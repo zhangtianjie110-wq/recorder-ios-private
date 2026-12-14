@@ -140,7 +140,7 @@ struct Home: View {
                                     let count = store.library.notices.filter(\.unread).count
                                     if count > 0 { Text("\(count)").font(.caption2.bold()).padding(4).background(.red, in: Capsule()).foregroundStyle(.white) }
                                 }
-                        }
+                        }.accessibilityLabel("通知")
                     }
                     Stats()
                     Button(action: storage) { CapacityCard() }
@@ -191,7 +191,7 @@ struct Home: View {
         .alert("录制时请留在 App 里", isPresented: Binding(get: { first != nil }, set: { if !$0 { first = nil } })) {
             if let first { Button("开始录制") { reminded = true; store.start(first) } }
             Button("取消", role: .cancel) {}
-        } message: { Text("录制时会保持常亮。锁屏或切换应用可能中断录制。") }
+        } message: { Text("未获后台许可时会保持常亮。锁屏或切换应用仍可能中断录制。") }
     }
     func row(_ channel: Channel) -> some View {
         let job = store.jobs[channel.id]
@@ -245,7 +245,7 @@ struct Home: View {
             }
             let old = store.library.channels[index]
             item.id = old.id; item.name = old.name; item.saved = old.saved; item.duocai = old.duocai
-            store.library.channels[index] = item; store.states[updating] = nil; store.online.remove(updating); store.held.remove(updating); store.save()
+            store.library.channels[index] = item; store.states[updating] = nil; store.online.remove(updating); store.save()
             self.updating = nil; address = ""; undo = nil; return
         }
         item.name = item.profile ? url.lastPathComponent : "\(host) · \(store.library.channels.count + 1)"

@@ -153,7 +153,8 @@ struct Notices: View {
         VStack(alignment: .leading, spacing: 20) {
             Text(item.date.formatted()).font(.caption).foregroundStyle(.secondary)
             Text(item.text)
-            if item.title == "录制失败", let channel = store.library.channels.first(where: { $0.id == item.channel }) {
+            if ["录制失败", "录制意外中断", "录制中断，已有录像已保存"].contains(item.title),
+               let channel = store.library.channels.first(where: { $0.id == item.channel }), store.jobs[channel.id] == nil {
                 Button("重新开始录制") { dismiss(); store.start(channel) }.buttonStyle(.borderedProminent)
             }
             if let clip = store.library.clips.first(where: { $0.id == item.clip }) {
@@ -165,7 +166,7 @@ struct Notices: View {
             else if let id = item.channel {
                 if let job = store.jobs[id] { Text(job.seconds.clock).monospacedDigit(); Button("停止录制", role: .destructive) { job.stop() } }
                 Button("查看主播") { open(item, false) }
-            } else { Button("去清理") { open(item, false) } }
+            } else if item.title == "存储快满" { Button("去清理") { open(item, false) } }
             Button("删除这条通知", role: .destructive) {
                 path = []; removed = item; store.library.notices.removeAll { $0.id == item.id }; store.save()
             }
@@ -316,7 +317,7 @@ struct SettingsView: View {
     }
     @ViewBuilder var storage: some View {
         CapacityCard()
-        Text("约还能录 \(max(0, Int(store.available / 1_000_000_000) - 1) / (quality == 720 ? 1 : quality == 1080 ? 2 : 3)) 小时 · 按默认画质估算").font(.caption).foregroundStyle(.secondary)
+        Text("约还能录 \(Int(max(0, store.available - store.spaceReserve) / 1_000_000_000) / (quality == 720 ? 1 : quality == 1080 ? 2 : 3)) 小时 · 按单路默认画质估算").font(.caption).foregroundStyle(.secondary)
         VStack(spacing: 14) {
             Text("录像保留").frame(maxWidth: .infinity, alignment: .leading)
             Picker("保留", selection: $retention) { ForEach([7,14,30,0], id: \.self) { days in Text(days == 0 ? "永久" : "\(days) 天").tag(days) } }.pickerStyle(.segmented)

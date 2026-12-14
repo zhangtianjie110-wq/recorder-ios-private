@@ -19,6 +19,10 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Check recording state decisions
+        run: |
+          swiftc Sources/RecordingPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/check-policy"
+          "$RUNNER_TEMP/check-policy"
       - run: brew install xcodegen
       - run: bash build.sh "$MODE"
         env:

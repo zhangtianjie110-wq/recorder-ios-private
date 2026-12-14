@@ -8,6 +8,7 @@ import socket
 import subprocess
 import uuid
 import threading
+import time
 
 
 def command(*args):
@@ -29,6 +30,10 @@ def native_library(folder):
     lib.capture_create.restype = ct.c_void_p
     lib.capture_destroy.argtypes = [ct.c_void_p]
     lib.capture_destroy.restype = None
+    lib.capture_stop.argtypes = [ct.c_void_p]
+    lib.capture_stop.restype = None
+    lib.capture_seconds.argtypes = [ct.c_void_p]
+    lib.capture_seconds.restype = ct.c_double
     lib.capture_run.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_char_p, ct.c_int64, ct.c_double, ct.c_int]
     return lib
 
@@ -67,18 +72,80 @@ def verify(path, interrupted, segmented=False):
     return frames, round(skew, 3)
 
 
-def check_segments(folder, lib):
+def check_stop(folder, lib):
+    data = fixture('flv')
+    path = folder / 'stopped.mp4'
+    if lib is None:
+        source = folder / 'stop.flv'
+        source.write_bytes(data)
+        try:
+            with subprocess.Popen(['ffmpeg', '-v', 'error', '-readrate', '2', '-i', str(source),
+                                   '-c', 'copy', '-movflags', 'frag_keyframe+empty_moov+default_base_moof+delay_moov',
+                                   '-flush_packets', '1', str(path)], stdin=subprocess.PIPE) as process:
+                try:
+                    deadline = time.monotonic() + 10
+                    while not path.exists() or path.stat().st_size < 4096:
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            raise AssertionError('no saved fragment before stop')
+                        time.sleep(.05)
+                    process.communicate(b'q', timeout=5)
+                    if process.returncode != 0:
+                        raise AssertionError('FFmpeg stop failed')
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        finally:
+            source.unlink()
+    else:
+        capture = lib.capture_create()
+        if not capture:
+            raise MemoryError('capture_create')
+        try:
+            with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(1) as worker:
+                server.bind(('127.0.0.1', 0))
+                server.listen(1)
+                server.settimeout(8)
+                address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+                job = worker.submit(lib.capture_run, capture, address, bytes(path), 1000000000, 20, 0)
+                peer, _ = server.accept()
+                with peer:
+                    peer.settimeout(8)
+                    peer.sendall(data[:len(data) * 7 // 8])
+                    deadline = time.monotonic() + 8
+                    while lib.capture_seconds(capture) < 4:
+                        if job.done() or time.monotonic() >= deadline:
+                            raise AssertionError('native recording did not reach four seconds')
+                        time.sleep(.05)
+                    lib.capture_stop(capture)
+                    if job.result(timeout=5) != 0:
+                        raise AssertionError('manual stop was not acknowledged')
+        finally:
+            lib.capture_destroy(capture)
+    print('Manual stop: playable partial file', verify(path, True), flush=True)
+
+
+def check_segments(folder, lib, kind):
+    def audio_hashes(path):
+        output = command('ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_packets',
+                         '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(path))
+        return [packet['data_hash'] for packet in json.loads(output)['packets']]
+
     def hashes(path):
         output = command('ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:v',
                          '-fps_mode', 'passthrough', '-f', 'framemd5', '-')
         return [row.split(b',')[-1].strip() for row in output.splitlines() if not row.startswith(b'#')]
 
-    sample = folder / 'source.ts'
-    sample.write_bytes(fixture('mpegts'))
+    print('Segment continuity:', kind, flush=True)
+    sample = folder / ('source.ts' if kind == 'mpegts' else 'source.flv')
+    sample.write_bytes(fixture(kind))
+    filters = ['-bsf:a', 'aac_adtstoasc'] if kind == 'mpegts' else []
     try:
         expected = hashes(sample)
+        reference = folder / 'reference.mp4'
+        command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', *filters, str(reference))
+        expected_audio = audio_hashes(reference)
         if lib is None:
-            command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', '-bsf:a', 'aac_adtstoasc',
+            command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', *filters,
                     '-f', 'segment', '-segment_time', '2', '-reset_timestamps', '1', str(folder / 'part%02d.mp4'))
         else:
             capture = lib.capture_create()
@@ -116,6 +183,10 @@ def check_segments(folder, lib):
         if len(parts) < 2 or len(expected) != 120 or actual != expected:
             raise AssertionError((len(expected), len(actual), counts))
         print('Ordered video frame hashes match:', len(actual), counts)
+        audio = [digest for part in parts for digest in audio_hashes(part)]
+        if not audio or not expected_audio or audio not in (expected_audio, expected_audio[1:]):
+            raise AssertionError(('audio discontinuity', len(expected_audio), len(audio)))
+        print('Ordered AAC packet hashes match:', len(audio), 'leading packets skipped:', len(expected_audio) - len(audio))
     finally:
         sample.unlink()
 
@@ -167,9 +238,14 @@ if __name__ == '__main__':
     try:
         engine = None if options.cli else native_library(root)
         print('FFmpeg CLI baseline' if options.cli else 'Media.c native')
+        check_stop(root, engine)
         for concurrency in (1, 3, 5):
             run(root, engine, concurrency)
-        check_segments(root, engine)
+        for kind in ('mpegts', 'flv'):
+            check_segments(root, engine, kind)
+            for output in root.glob('part*.mp4'):
+                output.unlink()
+            (root / 'reference.mp4').unlink()
     finally:
         for output in root.glob('*.mp4'):
             output.unlink()

@@ -33,9 +33,9 @@ if [ ! -f "$prefix/lib/libavformat.a" ]; then
   cd "$root"
 fi
 unset SDKROOT
-xcodegen generate
 if [ "$mode" = simulator ]; then
-  xcodebuild -project Recorder.xcodeproj -scheme Recorder -configuration Debug \
+  xcodegen generate --spec simulator.yml
+  xcodebuild -project Recorder.xcodeproj -scheme RecorderInteraction -configuration Debug \
     -destination 'generic/platform=iOS Simulator' -derivedDataPath build/simulator \
     ARCHS=arm64 HEADER_SEARCH_PATHS="$prefix/include" LIBRARY_SEARCH_PATHS="$prefix/lib" build
   device_spec=$(xcrun simctl list devices available -j | python3 -c '
@@ -66,9 +66,14 @@ print(*max(choices)[2:])')
     xcrun simctl io "$device" screenshot "build/home-$appearance.png"
     test -s "build/home-$appearance.png"
   done
-  echo 'Simulator launch checks passed; IPA packaging skipped.'
+  xcrun simctl terminate "$device" app.personal.localrecorder
+  xcodebuild -project Recorder.xcodeproj -scheme RecorderInteraction -configuration Debug \
+    -destination "platform=iOS Simulator,id=$device" -derivedDataPath build/simulator \
+    -parallel-testing-enabled NO ARCHS=arm64 HEADER_SEARCH_PATHS="$prefix/include" LIBRARY_SEARCH_PATHS="$prefix/lib" test
+  echo 'Simulator launch and interaction checks passed; IPA packaging skipped.'
   exit 0
 fi
+xcodegen generate
 xcodebuild -project Recorder.xcodeproj -scheme Recorder -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
 if [ "$mode" = check ]; then
   echo 'Device build passed; IPA packaging skipped.'

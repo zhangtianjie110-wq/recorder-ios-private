@@ -8,19 +8,23 @@
 struct Capture {
     atomic_int cancelled;
     atomic_llong bytes, elapsed;
-    int64_t deadline, activity;
+    int64_t deadline, activity, payload;
     AVFormatContext *input;
     AVPacket *next;
+    AVPacket *ahead[32];
+    unsigned head, count;
 };
 Capture *capture_create(void) { return calloc(1, sizeof(Capture)); }
 void capture_stop(Capture *capture) { atomic_store(&capture->cancelled, 1); }
 void capture_destroy(Capture *capture) {
+    for (unsigned index = 0; index < 32; index++) av_packet_free(&capture->ahead[index]);
     av_packet_free(&capture->next);
     avformat_close_input(&capture->input);
     free(capture);
 }
 int64_t capture_size(Capture *capture) { return atomic_load(&capture->bytes); }
 double capture_seconds(Capture *capture) { return atomic_load(&capture->elapsed) / 1000000.0; }
+int64_t capture_payload(Capture *capture) { return capture->payload; }
 static int interrupted(void *opaque) {
     Capture *capture = opaque;
     int64_t now = av_gettime_relative();
@@ -41,6 +45,8 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     int result = -1, ready = 0, video = -1, audio = -1;
     int64_t origin = AV_NOPTS_VALUE;
     int64_t payload_bytes = 0;
+    int64_t split_at = AV_NOPTS_VALUE, queued_bytes = 0;
+    capture->payload = 0;
     if (!input || !packet || atomic_load(&capture->cancelled)) goto cleanup;
     capture->activity = av_gettime_relative();
     capture->deadline = capture->activity + (int64_t)(duration * 1000000);
@@ -76,18 +82,41 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         int status = 0;
         if (!buffered) {
             av_packet_unref(packet);
-            status = av_read_frame(input, packet);
+            if (capture->count && split_at == AV_NOPTS_VALUE) {
+                av_packet_move_ref(packet, capture->ahead[capture->head]);
+                av_packet_free(&capture->ahead[capture->head]);
+                capture->head = (capture->head + 1) % 32;
+                capture->count--;
+            } else {
+                status = av_read_frame(input, packet);
+                if (status >= 0) capture->payload += packet->size;
+            }
         }
         buffered = 0;
         if (interrupted(capture)) {
             result = (atomic_load(&capture->cancelled) || av_gettime_relative() >= capture->deadline) ? 0 : -1;
             break;
         }
-        if (status < 0) { result = status == AVERROR_EOF ? 2 : -1; break; }
+        if (status < 0) {
+            result = split_at != AV_NOPTS_VALUE ? 1 : (status == AVERROR_EOF ? 2 : -1);
+            break;
+        }
         int track = packet->stream_index;
         if ((track != video && track != audio) || packet->dts == AV_NOPTS_VALUE) continue;
         AVRational base = input->streams[track]->time_base;
         int64_t stamp = av_rescale_q(packet->dts, base, AV_TIME_BASE_Q);
+        if (split_at != AV_NOPTS_VALUE && (track == video || stamp >= split_at)) {
+            unsigned slot = (capture->head + capture->count) % 32;
+            capture->ahead[slot] = av_packet_clone(packet);
+            if (!capture->ahead[slot]) goto cleanup;
+            capture->count++;
+            queued_bytes += packet->size;
+            if (track == audio || capture->count == 32 || queued_bytes >= 1048576 || stamp - split_at >= 500000) {
+                result = 1;
+                break;
+            }
+            continue;
+        }
         if (origin == AV_NOPTS_VALUE) {
             if (track != video || !(packet->flags & AV_PKT_FLAG_KEY)) continue;
             origin = stamp;
@@ -107,6 +136,12 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         if (track == video && (packet->flags & AV_PKT_FLAG_KEY) &&
             (payload_bytes >= limit || output->pb->bytes_written >= limit ||
              (preview && stamp - origin >= 4000000))) {
+            if (!preview && !capture->count) {
+                capture->next = av_packet_clone(packet);
+                if (!capture->next) goto cleanup;
+                split_at = stamp;
+                continue;
+            }
             result = 1;
             break;
         }
@@ -133,7 +168,8 @@ cleanup:
     if (output) avformat_free_context(output);
     if (result == 1) {
         capture->input = input;
-        capture->next = packet;
+        if (capture->next) av_packet_free(&packet);
+        else capture->next = packet;
         return result;
     }
     avformat_close_input(&input);

@@ -1,0 +1,23 @@
+include:
+  - project.yml
+targets:
+  RecorderUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Recorder
+    settings:
+      base:
+        TEST_TARGET_NAME: Recorder
+        PRODUCT_BUNDLE_IDENTIFIER: app.personal.localrecorder.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: '5.0'
+schemes:
+  RecorderInteraction:
+    build:
+      targets:
+        Recorder: all
+        RecorderUITests: [test]
+    test:
+      targets: [RecorderUITests]
