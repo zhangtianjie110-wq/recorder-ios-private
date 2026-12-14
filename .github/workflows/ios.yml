@@ -6,7 +6,7 @@ name: Recorder iOS validation
         description: Build mode
         type: choice
         default: check
-        options: [check, ipa]
+        options: [check, simulator, ipa]
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,13 @@ jobs:
       - run: bash build.sh "$MODE"
         env:
           MODE: ${{ inputs.mode }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'simulator'
+        with:
+          name: Recorder-simulator-home
+          path: build/home-*.png
+          retention-days: 3
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: inputs.mode == 'ipa'
         with:
