@@ -1,0 +1,13 @@
+workflows:
+  ios-validation:
+    name: SuiLu iOS validation
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare XcodeGen
+        script: |
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Check recording policy, Release build and simulator interactions
+        script: bash build.sh validate
