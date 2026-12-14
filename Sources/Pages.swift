@@ -670,7 +670,7 @@ struct SettingsView: View {
             }.accessibilityIdentifier("clockActivity").onChange(of: clockActivity) { store.syncClock(reportFailure: true) }
             if clockActivity { clockControls }
             Toggle("应用内开播提醒",isOn:$liveNotify)
-            LabeledContent("时针 · 版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")
+            LabeledContent("随录 · 版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")
             Toggle("允许蜂窝网络", isOn: $cellular)
             Toggle("面容 ID 锁定", isOn: Binding(get: { face }, set: { value in
                 Task { if (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "更改应用锁定设置")) == true { face = value } }
