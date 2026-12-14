@@ -14,25 +14,31 @@ if [ "$mode" = simulator ]; then
   target=arm64-apple-ios26.0-simulator
   prefix="$root/build/simulator-vendor"
 fi
-SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
-export SDKROOT
+unset SDKROOT
 if [ ! -f "$prefix/lib/libavformat.a" ]; then
+  target_sdk=$(xcrun --sdk "$sdk" --show-sdk-path)
+  host_sdk=$(xcrun --sdk macosx --show-sdk-path)
+  host_cc=$(xcrun --sdk macosx -f clang)
+  printf '#include <ctype.h>\n' | "$host_cc" -isysroot "$host_sdk" -std=c11 -x c -fsyntax-only -
   mkdir -p "build/$sdk"
   cd "build/$sdk"
   curl --fail --location --retry 3 https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.bz2 -o ffmpeg.tar.bz2
   tar -xjf ffmpeg.tar.bz2
   cd ffmpeg-8.0.4
   ./configure --prefix="$prefix" --enable-cross-compile --target-os=darwin --arch=arm64 \
-    --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$SDKROOT" --disable-autodetect \
+    --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$target_sdk" --disable-autodetect \
+    --host-cc="$host_cc" --host-cflags="-isysroot $host_sdk" --host-ldflags="-isysroot $host_sdk" \
     --extra-cflags="-target $target" --extra-ldflags="-target $target" \
     --disable-programs --disable-doc --disable-debug --disable-everything --disable-avdevice \
     --disable-swscale --disable-swresample --disable-avfilter --enable-securetransport \
     --enable-protocol=file,https,tls,tcp,rtmp,rtmps,http --enable-demuxer=hls,mov,mpegts,flv,aac \
-    --enable-parser=h264,hevc,aac --enable-decoder=h264,hevc,aac --enable-muxer=mp4 --enable-bsf=aac_adtstoasc
+    --enable-parser=h264,hevc,aac --enable-decoder=h264,hevc,aac --enable-muxer=mp4 --enable-bsf=aac_adtstoasc || {
+      tail -n 45 ffbuild/config.log >&2
+      exit 1
+    }
   make -j3 install
   cd "$root"
 fi
-unset SDKROOT
 if [ "$mode" = simulator ]; then
   xcodegen generate --spec simulator.yml
   xcodebuild -project Recorder.xcodeproj -scheme RecorderInteraction -configuration Debug \
