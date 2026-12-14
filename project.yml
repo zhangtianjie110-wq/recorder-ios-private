@@ -6,7 +6,10 @@ targets:
   Recorder:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources: [Sources, Shared]
+    dependencies:
+      - target: RecordingClock
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.personal.localrecorder
@@ -22,10 +25,30 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: 随录
+        CFBundleDisplayName: 时针
+        NSSupportsLiveActivities: true
         NSFaceIDUsageDescription: 解锁私人录像与主播列表
         NSPhotoLibraryAddUsageDescription: 将选定的录像保存至照片
         UILaunchScreen: {}
         UIBackgroundModes: [processing]
         BGTaskSchedulerPermittedIdentifiers: ['$(PRODUCT_BUNDLE_IDENTIFIER).record.*']
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+  RecordingClock:
+    type: app-extension
+    platform: iOS
+    sources: [ClockWidget, Shared]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.personal.localrecorder.clock
+        SWIFT_VERSION: '5.0'
+        TARGETED_DEVICE_FAMILY: '1'
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        MARKETING_VERSION: '0.1'
+        CURRENT_PROJECT_VERSION: '1'
+    info:
+      path: ClockWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 时针
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

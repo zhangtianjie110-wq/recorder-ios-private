@@ -1,6 +1,100 @@
 import Foundation
 
+let clockStart = ContinuousClock.now
+var stability = WriteStability()
+for second in [0, 4, 8, 38, 48, 58, 67] {
+    precondition(!stability.advanced(at: clockStart.advanced(by: .seconds(second))))
+}
+precondition(stability.advanced(at: clockStart.advanced(by: .seconds(68))))
+precondition(!stability.advanced(at: clockStart.advanced(by: .seconds(81))))
+var backgroundTime = BackgroundTime()
+precondition(backgroundTime.display().subtitle == "0 分钟")
+backgroundTime.resume(at: clockStart)
+backgroundTime.resume(at: clockStart.advanced(by: .seconds(10)))
+backgroundTime.pause(at: clockStart.advanced(by: .seconds(45)))
+let secondVisit = clockStart.advanced(by: .seconds(200))
+precondition(backgroundTime.display(at: secondVisit).refreshAfter == .seconds(15))
+backgroundTime.resume(at: secondVisit)
+precondition(backgroundTime.display(at: secondVisit.advanced(by: .seconds(15))).subtitle == "1 分钟")
+precondition(backgroundTime.display(at: secondVisit.advanced(by: .seconds(3615))).subtitle == "1 小时 1 分钟")
+
+for remaining in [0.0, 7, 8, 20, Double.greatestFiniteMagnitude] {
+    for expired in [false, true] {
+        precondition(!RecordingPolicy.shouldFinishInBackground(continued: true, expired: expired, timeRemaining: remaining))
+        precondition(RecordingPolicy.shouldFinishInBackground(continued: false, expired: expired, timeRemaining: remaining) == (expired || remaining <= 8))
+    }
+}
+
+let failedCheck = ChannelStatus.failed("连接超时")
+for status in [ChannelStatus.pending, .live, failedCheck] {
+    precondition(status != .offline)
+    precondition(status.afterOfflineReport == .confirming)
+    precondition(status.afterOfflineReport.afterOfflineReport == .offline)
+}
+precondition(ChannelStatus.offline.afterOfflineReport == .offline)
+precondition(failedCheck.badge == "检测失败")
+let unavailable = ChannelStatus.liveUnavailable("暂无播放地址")
+precondition(unavailable.isLive && unavailable != .live && unavailable.issue != nil)
+precondition(!failedCheck.isLive && !ChannelStatus.confirming.isLive)
+let nestedPage = #"<script>window.data={"viewCamBase":{"model":{"avatar":{"caption":"quote \" and }"},"status":"public","isLive":true},"hlsPlaylist":"https:\/\/example.test\/live.m3u8"},"more":{"status":"offline"}};</script>"#
+let nested = ProfileSnapshot(page: nestedPage)
+precondition(nested?.state == .live && nested?.playlist == "https://example.test/live.m3u8")
+precondition(ProfileSnapshot(page: #"{"modelStatus":"public","isLive":true}"#)?.state == .live)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"isLive":true}}}"#)?.state == .liveOnly)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"off","isLive":false}},"online":true}"#)?.state == .offline)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public","isLive":false}}}"#)?.state == .unknown)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"groupShow","isLive":true}}}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"showStatus":"private","isLive":true}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"}},"recommendations":[{"hlsUrl":"https://example.test/not-target.m3u8"}]}"#)?.playlist == nil)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{},"model":{"status":"public"}}"#) == nil)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"}"#) == nil)
+let cameraFields = ProfileSnapshot(page: #"{"viewCamBase":{"model":{"hlsUrl":""},"showStatus":" PUBLIC ","isLive":true,"hlsUrl":"https://example.test/live.m3u8"}}"#)
+precondition(cameraFields?.state == .live && cameraFields?.playlist == "https://example.test/live.m3u8")
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"isPrivate":true}}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"showStatus":"private"}}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"isLive":false},"isLive":true}}"#) == nil)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"off"},"isLive":true}}"#)?.state == .unknown)
+
+var preview = PreviewRetry()
+precondition(PreviewRetry.isTerminalFailure(-2))
+precondition(PreviewRetry.isTerminalFailure(-3))
+precondition(!PreviewRetry.isTerminalFailure(-1))
+precondition(preview.canRetry)
+precondition(!preview.observe(advancing: false, at: clockStart))
+precondition(!preview.observe(advancing: false, at: clockStart.advanced(by: .seconds(11))))
+precondition(preview.observe(advancing: false, at: clockStart.advanced(by: .seconds(12))))
+for attempt in 1...3 {
+    precondition(preview.retry())
+    precondition(preview.attempt == attempt)
+}
+precondition(!preview.retry())
+precondition(!preview.canRetry)
+let playback = clockStart.advanced(by: .seconds(20))
+precondition(!preview.observe(advancing: true, at: playback))
+precondition(!preview.observe(advancing: true, at: playback.advanced(by: .seconds(29))))
+precondition(preview.attempt == 3)
+precondition(!preview.observe(advancing: true, at: playback.advanced(by: .seconds(30))))
+precondition(preview.attempt == 0)
+precondition(preview.canRetry)
+precondition(preview.retry())
+precondition(preview.attempt == 1)
+
 let manual = UUID(), interrupted = UUID()
+var inspection = InspectionPass()
+let originalPass = inspection.begin()
+precondition(inspection.accepts(manual, pass: originalPass))
+inspection.invalidate(manual)
+precondition(!inspection.accepts(manual, pass: originalPass))
+precondition(inspection.accepts(interrupted, pass: originalPass))
+let freshPass = inspection.begin()
+precondition(!inspection.accepts(interrupted, pass: originalPass))
+precondition(inspection.accepts(manual, pass: freshPass))
+precondition([Int.min, 0, 1, 2, 5, 6, Int.max].map(RecordingPolicy.limit) == [1, 1, 1, 2, 5, 5, 5])
+precondition(RecordingPolicy.confirmedMissing(CocoaError(.fileNoSuchFile)))
+precondition(RecordingPolicy.confirmedMissing(CocoaError(.fileReadNoSuchFile)))
+precondition(!RecordingPolicy.confirmedMissing(CocoaError(.fileReadNoPermission)))
+precondition(!RecordingPolicy.confirmedMissing(CocoaError(.fileWriteOutOfSpace)))
+precondition(!RecordingPolicy.confirmedMissing(URLError(.timedOut)))
 let started = Date()
 var removals = PendingRemovals()
 let ticketA = removals.stage(manual)
@@ -44,4 +138,52 @@ for permitted in [true, false] {
     precondition(RecordingPolicy.decision(stopped: false, expired: false, permitted: permitted) == (permitted ? .connect : .wait))
 }
 precondition(RecordingPolicy.delays == [2, 4, 8, 30, 60, 120])
+for (attempt, delay) in RecordingPolicy.delays.enumerated() {
+    precondition(RecordingPolicy.retry(transient: true, attempts: attempt, automatic: true) == .reconnect(delay))
+    precondition(RecordingPolicy.retry(transient: false, attempts: attempt, automatic: true) == .stop)
+}
+precondition(RecordingPolicy.retry(transient: true, attempts: 6, automatic: false) == .stop)
+precondition(RecordingPolicy.retry(transient: true, attempts: 6, automatic: true) == .deferRecovery)
+precondition(RecordingPolicy.retry(transient: false, attempts: 6, automatic: true) == .stop)
+
+var queue = RecordingQueue()
+let earlier = UUID(), later = UUID(), newcomer = UUID(), priority = UUID()
+queue.enqueue(earlier)
+queue.enqueue(later)
+queue.enqueue(earlier)
+let candidates = [newcomer, later, priority, earlier]
+precondition(queue.order(candidates, pinned: [priority]) == [priority, earlier, later, newcomer])
+precondition(queue.order(candidates, pinned: [later, earlier]) == [earlier, later, newcomer, priority])
+queue.dequeue(earlier)
+precondition(queue.order(candidates, pinned: []) == [later, newcomer, priority, earlier])
+precondition(queue.order([newcomer], pinned: []) == [newcomer] && queue.waiting.isEmpty)
+
+let retryTime = clockStart.advanced(by: .seconds(60))
+let cutoff = clockStart.advanced(by: .seconds(180))
+precondition(queue.admission(manual, held: true, now: retryTime) == .skip)
+precondition(queue.admission(manual, held: false, now: retryTime) == .start)
+queue.deferRecovery(interrupted, deadline: cutoff, now: clockStart)
+let monitored = [manual, interrupted, newcomer, newcomer]
+precondition(queue.order(monitored, pinned: [manual, interrupted], held: [manual, interrupted], now: clockStart) == [newcomer, manual, interrupted])
+precondition(queue.order(monitored, pinned: [manual, interrupted], held: [manual, interrupted], now: retryTime) == [interrupted, newcomer, manual])
+precondition(queue.admission(interrupted, held: true, now: retryTime.advanced(by: .seconds(-1))) == .skip)
+precondition(queue.admission(interrupted, held: true, now: retryTime) == .resume(cutoff))
+queue.enqueue(interrupted)
+precondition(queue.admission(interrupted, held: true, now: cutoff) == .skip)
+queue.remove(interrupted)
+precondition(queue.admission(interrupted, held: true, now: retryTime) == .skip)
+queue.deferRecovery(interrupted, deadline: retryTime, now: clockStart)
+precondition(queue.admission(interrupted, held: true, now: retryTime) == .skip)
+queue.deferRecovery(interrupted, deadline: cutoff, now: clockStart)
+_ = queue.order([], pinned: [])
+precondition(queue.admission(interrupted, held: true, now: retryTime) == .skip)
+
+precondition(RecordingPolicy.validMedia(playable: true, duration: 12, audio: 11.9, video: 12, bytes: 4000))
+precondition(!RecordingPolicy.validMedia(playable: false, duration: 12, audio: 12, video: 12, bytes: 4000))
+precondition(!RecordingPolicy.validMedia(playable: true, duration: 12, audio: 12, video: 12, bytes: 0))
+for invalid in [0.0, -1, Double.nan, Double.infinity] {
+    precondition(!RecordingPolicy.validMedia(playable: true, duration: invalid, audio: 12, video: 12, bytes: 4000))
+    precondition(!RecordingPolicy.validMedia(playable: true, duration: 12, audio: invalid, video: 12, bytes: 4000))
+    precondition(!RecordingPolicy.validMedia(playable: true, duration: 12, audio: 12, video: invalid, bytes: 4000))
+}
 print("Recording policy checks passed")

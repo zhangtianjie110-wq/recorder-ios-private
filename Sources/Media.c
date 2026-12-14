@@ -31,6 +31,10 @@ static int interrupted(void *opaque) {
     return atomic_load(&capture->cancelled) || now >= capture->deadline || now - capture->activity > 45000000;
 }
 
+static int input_error(int status) {
+    return status == AVERROR_HTTP_UNAUTHORIZED || status == AVERROR_HTTP_FORBIDDEN ? -3 : -1;
+}
+
 int capture_run(Capture *capture, const char *source, const char *path, int64_t limit, double duration, int preview) {
     AVFormatContext *input = capture->input, *output = NULL;
     AVPacket *packet = capture->next ? capture->next : av_packet_alloc();
@@ -57,7 +61,9 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         av_dict_set(&options, "tls_verify", "1", 0);
         av_dict_set(&options, "rw_timeout", "15000000", 0);
         av_log_set_level(AV_LOG_QUIET);
-        if (avformat_open_input(&input, source, NULL, &options) < 0 || avformat_find_stream_info(input, NULL) < 0) goto cleanup;
+        int status = avformat_open_input(&input, source, NULL, &options);
+        if (status >= 0) status = avformat_find_stream_info(input, NULL);
+        if (status < 0) { result = input_error(status); goto cleanup; }
         av_dict_free(&options);
     }
     video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
@@ -98,7 +104,9 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
             break;
         }
         if (status < 0) {
-            result = split_at != AV_NOPTS_VALUE ? 1 : (status == AVERROR_EOF ? 2 : -1);
+            result = input_error(status);
+            if (result != -3 && split_at != AV_NOPTS_VALUE) result = 1;
+            else if (status == AVERROR_EOF) result = 2;
             break;
         }
         int track = packet->stream_index;
@@ -145,8 +153,8 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         }
         if (track == video && (packet->flags & AV_PKT_FLAG_KEY) &&
             (payload_bytes >= limit || output->pb->bytes_written >= limit ||
-             (preview && stamp - origin >= 4000000))) {
-            if (!preview && !capture->count) {
+             (preview && stamp - origin >= 2000000))) {
+            if (!capture->count) {
                 capture->next = av_packet_clone(packet);
                 if (!capture->next) goto cleanup;
                 split_at = stamp;

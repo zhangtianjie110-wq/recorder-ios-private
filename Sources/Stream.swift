@@ -2,8 +2,26 @@ import Foundation
 
 struct StreamIssue: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let profileLive: Bool
+    let transient: Bool
+    init(_ message: String, profileLive: Bool = false, transient: Bool = false) {
+        self.message = message
+        self.profileLive = profileLive
+        self.transient = transient
+    }
     var errorDescription: String? { message }
+
+    static func inspection(_ error: Error) -> StreamIssue {
+        if let issue = error as? StreamIssue { return issue }
+        guard let network = error as? URLError else { return StreamIssue("读取来源失败，请检查链接后重试") }
+        switch network.code {
+        case .timedOut: return StreamIssue("连接超时，请检查网络后重试", transient: true)
+        case .notConnectedToInternet, .networkConnectionLost: return StreamIssue("网络连接已断开，请恢复网络后重试", transient: true)
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost: return StreamIssue("无法连接服务器，请检查链接和网络", transient: true)
+        case .cancelled: return StreamIssue("下载中止，资源可能超过大小限制")
+        default: return StreamIssue("连接来源失败（网络错误 \(network.errorCode)）")
+        }
+    }
 }
 
 struct Playlist {
@@ -76,72 +94,102 @@ private final class DownloadLimit: NSObject, URLSessionDownloadDelegate {
 
 actor StreamReader {
     private let session: URLSession
+    nonisolated let wifiOnly: Bool
     init(wifiOnly: Bool) {
+        self.wifiOnly = wifiOnly
         let config = URLSessionConfiguration.ephemeral
         config.allowsCellularAccess = !wifiOnly
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 35
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
         session = URLSession(configuration: config)
     }
     deinit { session.invalidateAndCancel() }
 
-    func load(_ address: URL, limit: Int = 32_000_000) async throws -> Data {
+    private func load(_ address: URL, limit: Int) async throws -> (data: Data, url: URL) {
+        try Task.checkCancellation()
         let (file, response) = try await session.download(from: address, delegate: DownloadLimit(limit))
         defer { try? FileManager.default.removeItem(at: file) }
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              http.url?.scheme == "https" else { throw StreamIssue("来源不可用，请检查授权及链接有效期") }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse, let finalURL = http.url,
+              finalURL.scheme == "https", finalURL.host != nil, finalURL.user == nil, finalURL.password == nil else {
+            throw StreamIssue("来源未返回有效的 HTTPS 响应")
+        }
+        switch http.statusCode {
+        case 200: break
+        case 401, 403: throw StreamIssue("来源拒绝访问（\(http.statusCode)），请检查授权和链接有效期")
+        case 404, 410: throw StreamIssue("找不到该来源（\(http.statusCode)），请检查链接")
+        case 429: throw StreamIssue("来源限制了请求频率，请稍后再试", transient: true)
+        default: throw StreamIssue("来源响应异常（HTTP \(http.statusCode)）", transient: (500...599).contains(http.statusCode))
+        }
         let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         guard size > 0, size <= limit else { throw StreamIssue("资源为空或超过单片大小限制") }
-        return try Data(contentsOf: file, options: .mappedIfSafe)
+        return (try Data(contentsOf: file, options: .mappedIfSafe), finalURL)
     }
 
-    func resolve(_ url: URL, quality: Int) async throws -> (URL, Playlist) {
-        let first = try Playlist(try await load(url, limit: 2_000_000), base: url)
-        guard !first.variants.isEmpty else { return (url, first) }
+    private func resolve(_ url: URL, quality: Int) async throws -> (URL, Playlist) {
+        let master = try await load(url, limit: 2_000_000)
+        let first = try Playlist(master.data, base: master.url)
+        guard !first.variants.isEmpty else { return (master.url, first) }
         let sorted = first.variants.sorted { $0.height > $1.height }
         let selected = sorted.first { quality == 0 || $0.height <= quality } ?? sorted[sorted.count - 1]
-        return (selected.url, try Playlist(try await load(selected.url, limit: 2_000_000), base: selected.url))
+        let media = try await load(selected.url, limit: 2_000_000)
+        return (media.url, try Playlist(media.data, base: media.url))
     }
 
-    func inspect(_ channel: Channel, quality: Int) async throws -> URL? {
+    func inspect(_ channel: Channel, quality: Int, preview: Bool = false) async throws -> URL? {
         guard !channel.missingAddress else { throw StreamIssue("请更新授权地址") }
         if channel.direct { return channel.url }
         var address = channel.url
         if channel.profile {
-            let data = try await load(address, limit: 6_000_000)
-            let page = String(decoding: data, as: UTF8.self)
-                .replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "\\u002F", with: "/")
-                .replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&")
+            let response = try await load(address, limit: 6_000_000)
+            let source = String(decoding: response.data, as: UTF8.self)
+            guard let profile = ProfileSnapshot(page: source) else {
+                throw StreamIssue("主页未返回可识别的主播信息，请检查主页链接")
+            }
+            switch profile.state {
+            case .offline: return nil
+            case .restricted: throw StreamIssue("该场直播不是公开直播，不支持录制")
+            case .unknown: throw StreamIssue("主页的开播信息不完整或相互矛盾，请重新检测")
+            case .liveOnly: throw StreamIssue("主页显示已开播，但无法确认是否为公开直播", profileLive: true)
+            case .live: break
+            }
             func field(_ pattern: String, in text: String) -> String? {
                 guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                       let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
                       let range = Range(match.range(at: 1), in: text) else { return nil }
                 return String(text[range])
             }
-            guard let marker = page.range(of: "\"viewCamBase\""),
-                  let model = field(#""model"\s*:\s*\{([^{}]{1,12000})"#, in: String(page[marker.upperBound...].prefix(22000))),
-                  let state = field(#""status"\s*:\s*"([^"]+)""#, in: model)?.lowercased() else {
-                throw StreamIssue("无法确认主页状态，请提供可用的授权直链")
-            }
-            if ["offline", "ended"].contains(state) { return nil }
-            guard ["live", "public", "online"].contains(state) else { throw StreamIssue("当前状态不支持录制") }
-            let scope = String(page[marker.upperBound...].prefix(32000))
-            var link = field(#""(?:hlsPlaylist|hlsUrl|playlistUrl)"\s*:\s*"(https://[^"{}]+\.m3u8[^"]*)""#, in: scope)
-            if link == nil, let template = field(#""hlsStreamUrlTemplate"\s*:\s*"([^"]+)""#, in: page),
-               let host = field(#""hlsStreamHost"\s*:\s*"([a-z0-9.-]+)""#, in: page),
-               let stream = field(#""streamName"\s*:\s*"([a-z0-9_-]+)""#, in: scope) {
+            var link = profile.playlist?.replacingOccurrences(of: "&amp;", with: "&")
+            if link == nil, let rawTemplate = field(#""hlsStreamUrlTemplate"\s*:\s*"([^"]+)""#, in: source),
+               let host = field(#""hlsStreamHost"\s*:\s*"([a-z0-9.-]+)""#, in: source),
+               let stream = profile.streamName, stream.range(of: #"^[a-zA-Z0-9_-]+$"#, options: .regularExpression) != nil {
+                let template = rawTemplate
+                    .replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "\\u002F", with: "/")
+                    .replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&")
                 link = template.replacingOccurrences(of: "{cdnHost}", with: host).replacingOccurrences(of: "{streamName}", with: stream).replacingOccurrences(of: "{suffix}", with: "_auto")
             }
-            guard let link, let media = URL(string: link), media.scheme == "https", media.host != nil else {
-                throw StreamIssue("主页未提供可直接录制的公开 HLS")
+            guard let link, let media = URL(string: link), media.scheme == "https", media.host != nil,
+                  media.user == nil, media.password == nil, media.pathExtension.lowercased() == "m3u8" else {
+                throw StreamIssue("主页未提供有效的公开 HLS 播放地址", profileLive: true)
             }
             address = media
         }
-        let (media, playlist) = try await resolve(address, quality: quality)
-        if playlist.ended { return nil }
-        guard playlist.hasMedia else { throw StreamIssue("等待媒体分片") }
-        return media
+        do {
+            let (media, playlist) = try await resolve(address, quality: quality)
+            if playlist.ended {
+                if channel.profile { throw StreamIssue("主页显示已开播，但当前播放列表已结束", transient: true) }
+                return nil
+            }
+            guard playlist.hasMedia else { throw StreamIssue("播放列表暂时没有可用分片", transient: true) }
+            return preview ? address : media
+        } catch {
+            let issue = StreamIssue.inspection(error)
+            throw StreamIssue(issue.message, profileLive: channel.profile, transient: issue.transient)
+        }
     }
 }

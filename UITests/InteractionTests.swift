@@ -41,6 +41,15 @@ final class InteractionTests: XCTestCase {
         tap(app.segmentedControls.buttons["存储"])
         XCTAssertTrue(app.segmentedControls.buttons["关"].isSelected)
         tap(app.segmentedControls.buttons["通用"])
+        let clock = app.switches["clockActivity"]
+        tap(clock)
+        let icon = app.buttons["计时图标"]
+        XCTAssertTrue(icon.waitForExistence(timeout: 5))
+        icon.swipeLeft()
+        XCTAssertTrue(app.staticTexts["计时样式预览 · 右滑或轻点显示图标"].waitForExistence(timeout: 3))
+        icon.swipeRight()
+        XCTAssertTrue(app.staticTexts["计时样式预览 · 左滑或轻点隐藏图标"].waitForExistence(timeout: 3))
+        tap(clock)
         let mini = app.switches["小窗播放"]
         XCTAssertTrue(mini.waitForExistence(timeout: 5))
         XCTAssertEqual(mini.value as? String, "1")

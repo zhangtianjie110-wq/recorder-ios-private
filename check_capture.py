@@ -16,9 +16,10 @@ def command(*args):
     return subprocess.check_output(args, timeout=45)
 
 
-def fixture(container):
+def fixture(container, aligned=False):
     return command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=192x108:rate=15',
                    '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '8', '-c:v', 'libx264',
+                   *(['-af', 'asetpts=PTS+1024'] if aligned else []),
                    '-threads', '1', '-bf', '0', '-g', '30', '-c:a', 'aac', '-f', container, '-')
 
 
@@ -27,7 +28,11 @@ def native_library(folder):
     source = Path(__file__).parent / 'Sources' / 'Media.c'
     command('cc', '-std=c11', '-shared', '-fPIC', str(source), '-lavformat', '-lavcodec',
             '-lavutil', '-o', str(target))
-    lib = ct.CDLL(str(target))
+    return load_library(target)
+
+
+def load_library(target):
+    lib = ct.CDLL(str(target.resolve()))
     lib.capture_create.restype = ct.c_void_p
     lib.capture_destroy.argtypes = [ct.c_void_p]
     lib.capture_destroy.restype = None
@@ -71,6 +76,32 @@ def verify(path, interrupted, segmented=False):
         raise AssertionError((path.name, skew))
     command('ffmpeg', '-v', 'error', '-xerror', '-i', str(path), '-f', 'null', '-')
     return frames, round(skew, 3)
+
+
+def check_failures(folder, lib):
+    for data, output, expected in [(b'invalid', folder / 'invalid.mp4', -1),
+                                   (fixture('flv'), folder / 'missing' / 'output.mp4', -2)]:
+        with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(1) as worker:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            server.settimeout(5)
+            address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+            capture = lib.capture_create()
+            if not capture:
+                raise MemoryError('capture_create')
+            try:
+                job = worker.submit(lib.capture_run, capture, address, bytes(output), 1000000, 5, 0)
+                try:
+                    peer, _ = server.accept()
+                    with peer:
+                        peer.sendall(data)
+                finally:
+                    result = job.result()
+                if result != expected or output.exists():
+                    raise AssertionError(f'{output.name}: expected {expected} and no file, got {result}')
+            finally:
+                lib.capture_destroy(capture)
+    print('Invalid input and missing output directory: passed')
 
 
 def check_stop(folder, lib):
@@ -125,7 +156,7 @@ def check_stop(folder, lib):
     print('Manual stop: playable partial file', verify(path, True), flush=True)
 
 
-def check_segments(folder, lib, kind):
+def check_segments(folder, lib, kind, preview=False, aligned=False):
     def audio_hashes(path):
         output = command('ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_packets',
                          '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(path))
@@ -136,15 +167,24 @@ def check_segments(folder, lib, kind):
                          '-fps_mode', 'passthrough', '-f', 'framemd5', '-')
         return [row.split(b',')[-1].strip() for row in output.splitlines() if not row.startswith(b'#')]
 
-    print('Segment continuity:', kind, flush=True)
+    print('Preview continuity:' if preview else 'Segment continuity:', kind, flush=True)
     sample = folder / ('source.ts' if kind == 'mpegts' else 'source.flv')
-    sample.write_bytes(fixture(kind))
+    sample.write_bytes(fixture(kind, aligned))
     filters = ['-bsf:a', 'aac_adtstoasc'] if kind == 'mpegts' else []
     try:
         expected = hashes(sample)
         reference = folder / 'reference.mp4'
         command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', *filters, str(reference))
         expected_audio = audio_hashes(reference)
+        skip = 0
+        if lib is not None:
+            streams = json.loads(command('ffprobe', '-v', 'error', '-show_entries',
+                                         'stream=codec_type,start_time', '-of', 'json', str(sample)))['streams']
+            starts = {stream['codec_type']: float(stream['start_time']) for stream in streams}
+            lead = starts['video'] - starts['audio']
+            if abs(lead - (0 if aligned else 1024 / 44100)) > .001:
+                raise AssertionError(('unexpected fixture timing', starts))
+            skip = int(lead > .001)
         if lib is None:
             command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', *filters,
                     '-f', 'segment', '-segment_time', '2', '-reset_timestamps', '1', str(folder / 'part%02d.mp4'))
@@ -168,7 +208,7 @@ def check_segments(folder, lib, kind):
                     sender = worker.submit(send_sample)
                     for index in range(8):
                         path = folder / f'part{index:02d}.mp4'
-                        result = lib.capture_run(capture, address, bytes(path), 1024, 20, 0)
+                        result = lib.capture_run(capture, address, bytes(path), 12_000_000 if preview else 1024, 20, int(preview))
                         if result == 2:
                             break
                         if result != 1:
@@ -180,12 +220,14 @@ def check_segments(folder, lib, kind):
                 lib.capture_destroy(capture)
         parts = sorted(folder.glob('part*.mp4'))
         counts = [verify(part, False, segmented=True) for part in parts]
+        if preview and [frames for frames, skew in counts] != [30, 30, 30, 30]:
+            raise AssertionError(('unexpected preview boundaries', counts))
         actual = [digest for part in parts for digest in hashes(part)]
         if len(parts) < 2 or len(expected) != 120 or actual != expected:
             raise AssertionError((len(expected), len(actual), counts))
         print('Ordered video frame hashes match:', len(actual), counts)
         audio = [digest for part in parts for digest in audio_hashes(part)]
-        if not audio or not expected_audio or audio not in (expected_audio, expected_audio[1:]):
+        if not audio or audio != expected_audio[skip:]:
             print('AAC differences:', [op for op in difflib.SequenceMatcher(None, expected_audio, audio, autojunk=False).get_opcodes() if op[0] != 'equal'][:12])
             print('AAC packets per part:', [len(audio_hashes(part)) for part in parts])
             raise AssertionError(('audio discontinuity', len(expected_audio), len(audio)))
@@ -234,18 +276,25 @@ def run(folder, lib, count):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cli', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--cli', action='store_true')
+    mode.add_argument('--library', type=Path, help='Test a locally compiled Media.c shared library')
     options = parser.parse_args()
     root = Path(__file__).parent / ('capture-check-' + uuid.uuid4().hex)
     root.mkdir()
     try:
-        engine = None if options.cli else native_library(root)
+        engine = None
+        if not options.cli:
+            engine = load_library(options.library) if options.library else native_library(root)
         print('FFmpeg CLI baseline' if options.cli else 'Media.c native')
+        if engine is not None:
+            check_failures(root, engine)
         check_stop(root, engine)
         for concurrency in (1, 3, 5):
             run(root, engine, concurrency)
-        for kind in ('mpegts', 'flv'):
-            check_segments(root, engine, kind)
+        for kind, preview, aligned in [('mpegts', False, False), ('flv', False, False),
+                                       ('flv', True, False), ('flv', False, True)]:
+            check_segments(root, engine, kind, preview, aligned)
             for output in root.glob('part*.mp4'):
                 output.unlink()
             (root / 'reference.mp4').unlink()

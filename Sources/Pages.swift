@@ -8,7 +8,10 @@ struct MediaSurface: UIViewRepresentable {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
     }
     func makeUIView(context: Context) -> Surface { Surface() }
-    func updateUIView(_ uiView: Surface, context: Context) { (uiView.layer as? AVPlayerLayer)?.player = player }
+    func updateUIView(_ uiView: Surface, context: Context) {
+        guard let layer = uiView.layer as? AVPlayerLayer, layer.player !== player else { return }
+        layer.player = player
+    }
 }
 
 struct LiveView: View {
@@ -18,12 +21,16 @@ struct LiveView: View {
     let close: () -> Void
     let play: (Clip) -> Void
     @AppStorage("mini") private var allowMini = true
+    @AppStorage("cellular") private var cellular = false
     @State private var player = AVPlayer()
     @State private var message = "正在连接直播…"
     @State private var muted = false
+    @State private var visible = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rotate = false
     @State private var retry = 0
     @State private var recordingStart: Date?
+    @State private var confirmContinuation = false
     @State private var right = true
     @State private var vertical: CGFloat = 0
     @GestureState private var drag: CGSize = .zero
@@ -31,7 +38,7 @@ struct LiveView: View {
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let width = min(204, size.width - 24)
+            let width = max(0, min(204, size.width - 24))
             let height = width * 9/16
             let margin = width / 2 + 14
             let bottom = max(height/2,size.height - height/2 - 90)
@@ -39,16 +46,20 @@ struct LiveView: View {
             ZStack {
                 Color.black
                 MediaSurface(player:player)
-                    .frame(width:rotate && !mini ? size.height : nil,height:rotate && !mini ? size.width : nil)
-                    .rotationEffect(.degrees(rotate && !mini ? 90 : 0))
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard !mini, message.isEmpty else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible.toggle() }
+                    }
                 if mini {
                     VStack {
                         HStack { if let job { Text(job.seconds.clock).font(.caption2).padding(5).background(.black.opacity(0.6),in:Capsule()) };Spacer();Button("关闭小窗",systemImage:"xmark.circle.fill",action:close) }
                         Spacer();HStack {Spacer();Button("放大",systemImage:"arrow.up.left.and.arrow.down.right.circle.fill"){mini = false}}
                     }.labelStyle(.iconOnly).padding(9).font(.title2)
-                } else { controls }
+                } else if visible || !message.isEmpty { controls.transition(.opacity) }
             }.foregroundStyle(.white).tint(.white)
-            .frame(width:mini ? width : size.width,height:mini ? height : size.height)
+            .frame(width:mini ? width : rotate ? size.height : size.width,height:mini ? height : rotate ? size.width : size.height)
+            .rotationEffect(.degrees(rotate && !mini ? 90 : 0))
             .clipShape(RoundedRectangle(cornerRadius:mini ? 20 : 0))
             .shadow(radius:mini ? 15 : 0)
             .position(x:mini ? (right ? size.width-margin : margin) + drag.width : size.width/2,y:mini ? position + drag.height : size.height/2)
@@ -57,17 +68,23 @@ struct LiveView: View {
                 withAnimation(.snappy) {right = (right ? size.width-margin : margin) + value.translation.width > size.width/2;vertical = min(0,max(height/2-bottom,position + value.translation.height-bottom))}
             },including:mini ? .all : .subviews)
         }.background { if !mini {Color.black.ignoresSafeArea()} }
+        .statusBarHidden(!mini && !visible && message.isEmpty)
+        .onChange(of: message) { if !message.isEmpty { visible = true; mini = false } }
+        .onChange(of: mini) { visible = true; rotate = false }
+        .accessibilityAction(.escape) { close() }
         .onDisappear {player.pause();player.replaceCurrentItem(with:nil)}
         .onChange(of:muted) {player.isMuted = muted}
         .onChange(of: job?.start, initial: true) { _, start in
             if let start { recordingStart = start }
         }
-        .task(id:"\(store.permitted)-\(retry)") {await connect()}
+        .task(id:"\(store.permitted)-\(cellular)-\(retry)") {await connect()}
     }
     var controls: some View {
         VStack {
-            Text(channel.name).bold().frame(maxWidth:.infinity).overlay(alignment:.leading){
-                Button("返回",systemImage:"chevron.left"){if allowMini && message.isEmpty {mini = true} else {close()}}.labelStyle(.iconOnly).padding(12).background(.ultraThinMaterial,in:Circle())
+            Text(channel.name).bold().lineLimit(1).padding(.horizontal, 18).padding(.vertical, 9)
+                .background(.black.opacity(0.4), in: Capsule()).padding(.horizontal, 54)
+                .frame(maxWidth:.infinity, minHeight: 50).overlay(alignment:.leading){
+                Button("返回",systemImage:"chevron.left"){if allowMini && message.isEmpty {mini = true} else {close()}}.buttonStyle(MediaButtonStyle())
             }
             Spacer()
             if !message.isEmpty {
@@ -94,83 +111,149 @@ struct LiveView: View {
                 }
             }
             Spacer()
-            if let job {Text("\(sizeText(job.bytes)) · 第 \(job.savedSegments+1) 段 · \(job.status)").font(.caption)}
-            HStack(spacing:20) {
-                Button(muted ? "取消静音" : "静音", systemImage:muted ? "speaker.slash.fill" : "speaker.wave.2.fill"){muted.toggle()}.labelStyle(.iconOnly)
-                Button {if let job {job.stop()} else {store.start(channel)}} label: {
-                    Label(job?.seconds.clock ?? "开始录制",systemImage:job == nil ? "circle.fill" : "stop.fill").bold().monospacedDigit().padding().background(job == nil ? Color.white : Color.red,in:Capsule()).foregroundStyle(job == nil ? Color.red : Color.white)
+            if let job {
+                if job.reason == nil {
+                    if job.continuedTask != nil {
+                        Label("本场续录已获准，可锁屏或切换应用", systemImage: "checkmark.circle").font(.subheadline)
+                    } else if job.continuationID != nil {
+                        Text("正在申请续录，请先不要锁屏或切换应用").font(.subheadline)
+                    } else {
+                        Button("锁屏续录", systemImage: "lock.rectangle") { confirmContinuation = true }
+                            .buttonStyle(.bordered)
+                            .confirmationDialog("允许系统显示本场续录进度？", isPresented: $confirmContinuation, titleVisibility: .visible) {
+                                Button("申请锁屏续录") { store.requestContinuation(job) }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text("iOS 会通过实时活动显示进度，不含主播名。请等到显示已获准再锁屏或切换应用。系统仍可能提前结束任务。取消则保持普通录制，离开前台后只能短暂续录。")
+                            }
+                    }
                 }
-                Button("切换方向",systemImage:rotate ? "rectangle.portrait" : "rectangle"){rotate.toggle()}.labelStyle(.iconOnly)
-            }.padding(10).padding(.horizontal,12).background(.ultraThinMaterial,in:Capsule())
+            }
+            HStack(spacing: 32) {
+                Button(muted ? "取消静音" : "静音", systemImage: muted ? "speaker.slash.fill" : "speaker.wave.2.fill") { muted.toggle() }
+                Button {
+                    if let job { job.stop() } else { store.start(channel) }
+                } label: {
+                    RoundedRectangle(cornerRadius: job == nil ? 24 : 6)
+                        .fill(Color(red: 239/255, green: 68/255, blue: 68/255))
+                        .frame(width: job == nil ? 46 : 28, height: job == nil ? 46 : 28)
+                }.buttonStyle(MediaButtonStyle(primary: true)).accessibilityLabel(job == nil ? "开始录制" : "停止录制")
+                    .disabled(job?.reason != nil)
+                Button("切换方向", systemImage: rotate ? "rectangle.portrait" : "rectangle") { rotate.toggle() }
+            }.buttonStyle(MediaButtonStyle())
+            if let job {
+                HStack(spacing: 6) {
+                    Circle().fill(.red).frame(width: 8, height: 8)
+                    Text(job.status == "录制中" ? job.seconds.clock : job.status).font(.subheadline.bold().monospacedDigit())
+                }
+            }
         }.padding(20)
     }
     func connect() async {
+        guard !Task.isCancelled else { return }
         player.pause();player.replaceCurrentItem(with:nil)
         guard !channel.expired, !channel.missingAddress else {message = "请更新授权地址";return}
         guard store.permitted else {message = "等待可用网络";return}
-        let wifiOnly = !store.defaults.bool(forKey:"cellular")
-        for attempt in 0...3 {
+        let wifiOnly = !cellular
+        var retries = PreviewRetry()
+        repeat {
+            let attempt = retries.attempt
             if Task.isCancelled {return}
             message = attempt == 0 ? "正在连接直播…" : "正在断线重连 · 第 \(attempt) 次尝试"
             if attempt > 0 {do {try await Task.sleep(for:.seconds(1 << attempt))} catch {return}}
             if channel.direct {
-                await previewDirect()
-                if message == "预览已结束" {message = "直播已结束";return}
+                let finished = await previewDirect(retries: &retries)
+                guard !Task.isCancelled else { return }
+                if finished { return }
             } else {
                 do {
-                    let address = try await StreamReader(wifiOnly:wifiOnly).inspect(channel,quality:store.defaults.integer(forKey:"quality"))
+                    let quality = store.defaults.integer(forKey: "quality")
+                    let address = try await store.streamReader().inspect(channel, quality: quality, preview: true)
                     try Task.checkCancellation()
                     guard let address else {message = "直播已结束";return}
                     let asset = AVURLAsset(url:address,options:[AVURLAssetAllowsCellularAccessKey:!wifiOnly])
-                    guard try await asset.load(.isPlayable) else {continue}
+                    guard try await asset.load(.isPlayable) else { throw StreamIssue("当前直播暂时无法播放") }
                     try Task.checkCancellation()
                     let item = AVPlayerItem(asset:asset)
+                    item.preferredForwardBufferDuration = 6
+                    if quality > 0 {
+                        item.preferredMaximumResolution = CGSize(width: CGFloat(quality) * 16 / 9, height: CGFloat(quality))
+                    }
+                    player.automaticallyWaitsToMinimizeStalling = true
                     player.replaceCurrentItem(with:item);player.play();message = ""
-                    var stalled = 0
+                    var previous = item.currentTime().seconds
                     while !Task.isCancelled && item.status != .failed {
                         try await Task.sleep(for:.seconds(1))
-                        stalled = player.timeControlStatus == .playing ? 0 : stalled + 1
-                        if stalled > 12 {break}
+                        let current = item.currentTime().seconds
+                        if retries.observe(advancing: current.isFinite && current > previous) { break }
+                        previous = current
                     }
-                } catch {if Task.isCancelled {return}}
+                } catch {
+                    if Task.isCancelled { return }
+                    let issue = StreamIssue.inspection(error)
+                    if !issue.transient || !retries.canRetry { message = issue.message; return }
+                }
             }
             guard !Task.isCancelled else {return}
             player.pause();player.replaceCurrentItem(with:nil)
-        }
+        } while retries.retry()
         message = "无法连接直播"
     }
-    private func previewDirect() async {
-        guard let bridge = Bridge() else { message = "预览无法启动"; return }
-        var last: URL?
+    private func previewDirect(retries: inout PreviewRetry) async -> Bool {
+        guard let bridge = Bridge() else { message = "预览无法启动"; return true }
+        let queue = AVQueuePlayer()
+        queue.isMuted = muted
+        queue.actionAtItemEnd = .advance
+        player = queue
+        var pending: [(item: AVPlayerItem, file: URL)] = []
         defer {
-            if let last {
-                if (player.currentItem?.asset as? AVURLAsset)?.url == last {
-                    player.pause(); player.replaceCurrentItem(with: nil)
-                }
-                try? FileManager.default.removeItem(at: last)
-            }
+            queue.pause()
+            queue.removeAllItems()
+            for part in pending { try? FileManager.default.removeItem(at: part.file) }
         }
         while !Task.isCancelled && store.permitted {
-            store.storage()
-            guard store.available > 1_100_000_000 else { message = "预览空间不足"; return }
+            guard queue.status != .failed, queue.currentItem?.status != .failed else { return false }
+            store.storage(shared: true)
+            guard store.available > store.spaceReserve else { message = "预览空间不足"; return true }
             let file = URL.temporaryDirectory.appending(path: "suilu-preview-" + UUID().uuidString + ".mp4")
             let code = await withTaskCancellationHandler {
                 await bridge.run(channel.url, file, 12_000_000, 25, preview: true)
             } onCancel: { capture_stop(bridge.pointer) }
             guard !Task.isCancelled, store.permitted, code >= 0, capture_seconds(bridge.pointer) > 0 else {
                 try? FileManager.default.removeItem(at: file)
-                if !Task.isCancelled { player.pause(); player.replaceCurrentItem(with: nil); message = "预览失败，请检查授权及网络" }
-                return
+                if !Task.isCancelled { message = "预览失败，请检查授权及网络" }
+                return PreviewRetry.isTerminalFailure(code)
             }
-            player.replaceCurrentItem(with: AVPlayerItem(url: file)); player.play(); message = ""
-            if let last { try? FileManager.default.removeItem(at: last) }
-            last = file
-            if code != 1 {
-                try? await Task.sleep(for: .seconds(capture_seconds(bridge.pointer) + 1))
-                if !Task.isCancelled { player.replaceCurrentItem(with: nil); message = "预览已结束" }
-                return
+            let item = AVPlayerItem(url: file)
+            guard queue.canInsert(item, after: nil) else {
+                try? FileManager.default.removeItem(at: file)
+                return false
             }
+            if queue.currentItem == nil { queue.pause() }
+            queue.insert(item, after: nil)
+            pending.append((item, file))
+            if queue.items().count >= 2 || code != 1 {
+                if queue.rate == 0 { queue.play() }
+                _ = retries.observe(advancing: queue.timeControlStatus == .playing)
+                message = ""
+            } else {
+                _ = retries.observe(advancing: false)
+                message = "正在缓冲直播…"
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(code == 1 ? 30 : 90))
+            while queue.items().count >= (code == 1 ? 3 : 1) {
+                guard !Task.isCancelled, store.permitted, queue.status != .failed,
+                      queue.currentItem?.status != .failed, ContinuousClock.now < deadline else { return false }
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return true }
+            }
+            let items = queue.items()
+            while let first = pending.first, !items.contains(where: { $0 === first.item }) {
+                try? FileManager.default.removeItem(at: first.file)
+                pending.removeFirst()
+            }
+            if code != 1 { message = "直播已结束"; return true }
         }
+        return false
     }
 }
 
@@ -178,79 +261,85 @@ struct Notices: View {
     @Environment(Recorder.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var removed: Notice?
-    var open: (Notice, Bool) -> Void
-    @State private var path: [UUID] = []
-    func group(_ date: Date) -> String {
-        Calendar.current.isDateInToday(date) ? "今天" : Calendar.current.isDateInYesterday(date) ? "昨天" : "更早"
-    }
+    @State private var clearing = false
+    @State private var deletingIDs = Set<UUID>()
+
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack {
             List {
                 ForEach(["今天", "昨天", "更早"], id: \.self) { name in
-                    let notices = store.library.notices.filter { group($0.date) == name }
-                    if !notices.isEmpty {
-                        Section(name) {
-                            ForEach(notices) { item in
-                                NavigationLink(value: item.id) {
-                                    HStack {
-                                        Image(systemName: item.title == "录制完成" ? "checkmark.circle.fill" : item.title == "开始录制" ? "record.circle" : "exclamationmark.triangle.fill")
-                                            .foregroundStyle(item.title == "录制完成" ? Color.green : item.title == "开始录制" ? .red : .orange).font(.title2)
-                                        VStack(alignment: .leading) {
-                                            HStack { Text(item.title).bold(); if item.unread { Circle().fill(.blue).frame(width: 7, height: 7) }; Spacer(); Text(item.date, style: .time).font(.caption) }
-                                            Text(item.text).lineLimit(1).font(.caption).foregroundStyle(.secondary)
-                                        }
-                                    }
-                                }.swipeActions { Button("删除", role: .destructive) { removed = item; store.library.notices.removeAll { $0.id == item.id }; store.save() } }
-                            }
-                        }
+                    let items = store.library.notices.filter { group($0.date) == name }
+                    if !items.isEmpty {
+                        Section(name) { ForEach(items) { item in row(item) } }
                     }
                 }
-            }.scrollContentBackground(.hidden).backdrop().navigationTitle("通知")
-                .navigationDestination(for: UUID.self) { id in
-                    if let item = store.library.notices.first(where: { $0.id == id }) { detail(item) }
+            }.listStyle(.insetGrouped).scrollContentBackground(.hidden).backdrop()
+            .navigationTitle("通知").navigationBarTitleDisplayMode(.inline)
+            .overlay {
+                if store.library.notices.isEmpty {
+                    EmptyState(icon: "bell", title: "没有通知", detail: "主播开播、保存完成和连接中断\n都会在这里提醒你。") { EmptyView() }
                 }
-                .overlay {
-                    if store.library.notices.isEmpty {
-                        EmptyState(icon: "bell", title: "没有通知", detail: "主播开播、录制完成和连接中断\n都会在这里提醒你。") { EmptyView() }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("返回", systemImage: "chevron.left") { dismiss() }.labelStyle(.iconOnly)
+                }
+                if !store.library.notices.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("全部删除", role: .destructive) {
+                            deletingIDs = Set(store.library.notices.map(\.id)); clearing = true
+                        }.tint(.red).disabled(store.locked)
                     }
                 }
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { Button("返回") { dismiss() } }
-                    if store.library.notices.contains(where: { $0.unread }) {
-                        ToolbarItem(placement: .topBarTrailing) { Button("全部已读") { for index in store.library.notices.indices { store.library.notices[index].unread = false }; store.save() } }
-                    }
+            }
+            .alert("删除全部通知？", isPresented: $clearing) {
+                Button("删除", role: .destructive) {
+                    guard !store.locked else { return }
+                    store.library.notices.removeAll { deletingIDs.contains($0.id) }
+                    removed = nil; store.save()
                 }
-                .safeAreaInset(edge: .bottom) {
-                    if let removed { Button("已删除通知 · 撤销") { store.library.notices.append(removed); store.library.notices.sort { $0.date > $1.date }; store.save(); self.removed = nil }.buttonStyle(.borderedProminent) }
+                Button("取消", role: .cancel) {}
+            } message: { Text("将删除这 \(deletingIDs.count) 条通知，不会删除图库中的视频。") }
+            .safeAreaInset(edge: .bottom) {
+                if let removed {
+                    Button("已删除通知 · 撤销") {
+                        store.library.notices.append(removed)
+                        store.library.notices.sort { $0.date > $1.date }
+                        self.removed = nil; store.save()
+                    }.buttonStyle(.borderedProminent).disabled(store.locked)
                 }
-        }
+            }
+        }.tint(.oceanInk)
     }
-    func detail(_ item: Notice) -> some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Image(systemName:item.clip != nil ? "checkmark.circle.fill" : item.title == "开播提醒" ? "dot.radiowaves.left.and.right" : "exclamationmark.triangle.fill").font(.largeTitle).foregroundStyle(item.clip != nil ? Color.green : Color.orange).frame(maxWidth:.infinity)
-            Text(item.title).font(.headline).frame(maxWidth:.infinity)
-            Text(item.date.formatted()).font(.caption).foregroundStyle(.secondary).frame(maxWidth:.infinity)
-            Text(item.text)
-            if ["录制失败", "录制意外中断", "录制中断，已有录像已保存"].contains(item.title),
-               let channel = store.library.channels.first(where: { $0.id == item.channel }), store.jobs[channel.id] == nil {
-                Button("重新开始录制") { dismiss(); store.start(channel) }.buttonStyle(.borderedProminent)
-            }
-            if let id = item.clip, let clip = store.availableClip(id) {
-                Button { open(item, false) } label: { Thumbnail(clip: clip) }.buttonStyle(.plain)
-                Button("去图库播放") { open(item, false) }.buttonStyle(.borderedProminent)
-                Button("在图库查看") { open(item, true) }
-                ShareLink(item: clip.url) { Label("分享", systemImage: "square.and.arrow.up") }
-            } else if item.clip != nil { Text("这段录像已经从图库删除。") }
-            else if let id = item.channel {
-                if let job = store.jobs[id] { Text(job.seconds.clock).monospacedDigit(); Button("停止录制", role: .destructive) { job.stop() } }
-                if store.library.channels.contains(where:{$0.id == id}) { Button("观看直播") { open(item, false) }.buttonStyle(.borderedProminent) }
-            } else if item.title == "存储快满" { Button("去清理") { open(item, false) } }
-            Button("删除这条通知", role: .destructive) {
-                path = []; removed = item; store.library.notices.removeAll { $0.id == item.id }; store.save()
-            }
-            Spacer()
-        }.padding(24).frame(maxWidth: .infinity, alignment: .leading).backdrop().navigationTitle(item.title)
-            .onAppear { if let index = store.library.notices.firstIndex(where: { $0.id == item.id }) { store.library.notices[index].unread = false; store.save() } }
+
+    private func group(_ date: Date) -> String {
+        Calendar.current.isDateInToday(date) ? "今天" : Calendar.current.isDateInYesterday(date) ? "昨天" : "更早"
+    }
+
+    private func row(_ item: Notice) -> some View {
+        let finished = item.displayTitle == "保存完成"
+        let live = item.displayTitle == "开播提醒" || item.displayTitle == "开始保存"
+        let color: Color = finished ? .green : live ? .red : .orange
+        return Button {
+            guard item.unread, !store.locked, let index = store.library.notices.firstIndex(where: { $0.id == item.id }) else { return }
+            store.library.notices[index].unread = false; store.save()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: finished ? "checkmark" : live ? "dot.radiowaves.left.and.right" : "exclamationmark.triangle")
+                    .foregroundStyle(color).frame(width: 40, height: 40).background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 13))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack { Text(item.displayTitle).font(.subheadline.bold()); Spacer(); Text(item.date, style: .time).font(.caption).foregroundStyle(.secondary) }
+                    Text(item.displayText).font(.caption).foregroundStyle(.secondary).lineLimit(item.unread ? 2 : nil)
+                }
+                if item.unread { Circle().fill(.red).frame(width: 8, height: 8) }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityValue(item.unread ? "未读" : "已读")
+        .swipeActions {
+            Button("删除", systemImage: "trash", role: .destructive) {
+                guard !store.locked else { return }
+                removed = item; store.library.notices.removeAll { $0.id == item.id }; store.save()
+            }.disabled(store.locked)
+        }
     }
 }
 
@@ -259,6 +348,9 @@ struct Gallery: View {
     @Binding var playing: Clip?
     let add: () -> Void
     @State private var filter = "全部"
+    @State private var selectedID: UUID?
+    @State private var deleting: Clip?
+    @Environment(\.scenePhase) private var phase
     @AppStorage("auto") private var automatic = true
     var body: some View {
         let clips = store.removals.count == 0 ? store.library.clips : store.library.clips.filter { !store.removals.contains($0.id) }
@@ -279,16 +371,54 @@ struct Gallery: View {
                     } }
                 }
                 if visible.isEmpty && filter == "收藏" {
-                    EmptyState(icon: "star", title: "还没有收藏", detail: "播放视频时点右上角的星标，\n就能收藏到这里。") { EmptyView() }
+                    EmptyState(icon: "star", title: "还没有收藏", detail: "长按录像，选择收藏，\n就能在这里找到它。") { EmptyView() }
                 } else {
                     ScrollView {
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 20) {
-                            ForEach(visible) { clip in Button { playing = clip } label: { Thumbnail(clip: clip).padding(8).background(.regularMaterial,in:RoundedRectangle(cornerRadius:22)) }.buttonStyle(.plain) }
+                            ForEach(visible) { clip in
+                                Thumbnail(clip: clip).padding(8).background(.regularMaterial,in:RoundedRectangle(cornerRadius:22))
+                                    .contentShape(Rectangle())
+                                    .gesture(LongPressGesture(minimumDuration: 0.5).exclusively(before: TapGesture()).onEnded { event in
+                                        if case .first = event {
+                                            UIImpactFeedbackGenerator(style: .light).impactOccurred(); selectedID = clip.id
+                                        } else { playing = store.availableClip(clip.id) }
+                                    })
+                                    .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+                                    .accessibilityAction { playing = store.availableClip(clip.id) }
+                                    .accessibilityAction(named: "录像操作") { selectedID = clip.id }
+                            }
                         }
                     }
                 }
             }
         }.padding(.horizontal, 20).padding(.top, 12).backdrop()
+        .overlay {
+            if let selectedID, let clip = store.availableClip(selectedID) {
+                ModalCard(close: { self.selectedID = nil }) {
+                    Thumbnail(clip: clip)
+                    HStack(spacing: 8) {
+                        option(clip.favorite == true ? "取消收藏" : "收藏", "star.fill", .orange) {
+                            guard let index = store.library.clips.firstIndex(where: { $0.id == clip.id }) else { return }
+                            store.library.clips[index].favorite = clip.favorite != true
+                            store.save(); self.selectedID = nil
+                        }
+                        option("保存", "square.and.arrow.down", .primary) {
+                            self.selectedID = nil; Task { await store.export(clip) }
+                        }
+                        option("删除", "trash", .red) { deleting = clip }
+                    }.disabled(store.locked)
+                    ShareLink(item: clip.url) { Label("分享录像", systemImage: "square.and.arrow.up").font(.footnote) }
+                }.accessibilityAction(.escape) { self.selectedID = nil }
+            }
+        }
+        .alert("删除这段录像？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { clip in
+            Button("删除", role: .destructive) {
+                selectedID = nil
+                if let current = store.availableClip(clip.id) { store.stageRemoval(current) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { clip in Text("\(clip.name) · \(clip.seconds.clock) · \(sizeText(clip.bytes))\n删除后有 5 秒可以撤销。") }
+        .onChange(of: phase) { if phase == .background { selectedID = nil; deleting = nil } }
         .onChange(of: clips.map(\.id)) {
             if clips.isEmpty || (filter != "收藏" && visible.isEmpty) { filter = "全部" }
         }
@@ -298,6 +428,41 @@ struct Gallery: View {
             }
         }
     }
+
+    private func option(_ title: String, _ icon: String, _ color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) { Image(systemName: icon); Text(title).font(.caption.bold()) }
+                .foregroundStyle(color).frame(maxWidth: .infinity).padding(.vertical, 12)
+                .background(color.opacity(0.08), in: RoundedRectangle(cornerRadius: 15))
+        }.buttonStyle(.plain)
+    }
+}
+
+@MainActor private enum CoverImages {
+    static let cache: NSCache<NSUUID, CGImage> = {
+        let cache = NSCache<NSUUID, CGImage>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        cache.countLimit = 40
+        return cache
+    }()
+
+    static func load(_ clip: Clip) async -> CGImage? {
+        let key = clip.id as NSUUID
+        if let cached = cache.object(forKey: key) { return cached }
+        let generator = AVAssetImageGenerator(asset: AVURLAsset(url: clip.url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 600, height: 600)
+        let target = CMTime(seconds: min(2, max(0, clip.seconds * 0.15)), preferredTimescale: 600)
+        for time in [target, .zero] {
+            guard !Task.isCancelled else { return nil }
+            if let frame = try? await generator.image(at: time), !Task.isCancelled {
+                let image = frame.image
+                cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+                return image
+            }
+        }
+        return nil
+    }
 }
 
 struct Thumbnail: View {
@@ -306,81 +471,113 @@ struct Thumbnail: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Color.indigo.opacity(0.12).aspectRatio(4.0/3, contentMode: .fit)
-                .overlay { if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() } }
+                .overlay {
+                    if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() }
+                    else { Image(systemName: "film").font(.title2).foregroundStyle(.secondary).accessibilityHidden(true) }
+                }
                 .overlay(alignment:.topLeading) { if clip.favorite == true { Image(systemName:"star.fill").foregroundStyle(.yellow).padding(8) } }
                 .overlay(alignment: .bottomTrailing) { Text(clip.seconds.clock).font(.caption2.bold()).padding(5).background(.black.opacity(0.6), in: Capsule()).foregroundStyle(.white).padding(7) }
                 .clipShape(RoundedRectangle(cornerRadius: 20))
             Text(clip.name).bold().lineLimit(1)
             Text("\(clip.date.formatted(date: .numeric, time: .shortened)) · \(sizeText(clip.bytes))").font(.caption2).foregroundStyle(.secondary)
         }.task(id: clip.id) {
-            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: clip.url))
-            generator.appliesPreferredTrackTransform = true; generator.maximumSize = CGSize(width: 480, height: 360)
-            image = try? await generator.image(at: .zero).image
+            image = nil
+            let cover = await CoverImages.load(clip)
+            if !Task.isCancelled { image = cover }
         }
     }
 }
 
+private struct MediaButtonStyle: ButtonStyle {
+    var primary = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.labelStyle(.iconOnly).font(primary ? .title : .title3)
+            .foregroundStyle(.white).frame(width: primary ? 72 : 50, height: primary ? 72 : 50)
+            .background(.white.opacity(configuration.isPressed ? 0.28 : 0.1), in: Circle())
+            .overlay(Circle().stroke(.white.opacity(primary ? 0.9 : 0.35), lineWidth: primary ? 3 : 1))
+    }
+}
+
 struct PlayerPage: View {
-    @Environment(Recorder.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let clip: Clip
     @State private var player = AVPlayer()
-    @State private var deleting = false
     @State private var position = 0.0
     @State private var dragging = false
     @State private var playing = true
-    @State private var rotate = false
+    @State private var visible = true
+    @State private var failed = false
+
     var body: some View {
-        let favorite = store.library.clips.first(where:{$0.id == clip.id})?.favorite == true
         ZStack {
             Color.black.ignoresSafeArea()
-            GeometryReader { proxy in
-                MediaSurface(player:player).frame(width:rotate ? proxy.size.height : proxy.size.width,height:rotate ? proxy.size.width : proxy.size.height).rotationEffect(.degrees(rotate ? 90 : 0)).position(x:proxy.size.width/2,y:proxy.size.height/2)
+            MediaSurface(player: player).ignoresSafeArea().contentShape(Rectangle())
+                .onTapGesture { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible.toggle() } }
+            if failed { Text("无法播放这段录像，原文件已保留").padding().multilineTextAlignment(.center) }
+            if visible || failed {
+                VStack(spacing: 14) {
+                    VStack(spacing: 2) {
+                        Text(clip.name).bold().lineLimit(1)
+                        Text(clip.date.formatted(date: .abbreviated, time: .shortened)).font(.caption2)
+                    }.padding(.horizontal, 16).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
+                        .padding(.horizontal, 54).frame(maxWidth: .infinity, minHeight: 50)
+                        .overlay(alignment: .leading) { Button("返回", systemImage: "chevron.left") { player.pause(); dismiss() }.buttonStyle(MediaButtonStyle()) }
+                    Spacer()
+                    HStack {
+                        Text(position.clock)
+                        Slider(value: $position, in: 0...max(1, clip.seconds)) { editing in
+                            dragging = editing; if !editing { seek(position) }
+                        }.accessibilityLabel("播放进度")
+                        Text(clip.seconds.clock)
+                    }.font(.caption2.monospacedDigit())
+                    HStack(spacing: 32) {
+                        Button("后退15秒", systemImage: "gobackward.15") { seek(position - 15) }
+                        Button(playing ? "暂停" : "播放", systemImage: playing ? "pause.fill" : "play.fill") {
+                            if playing { player.pause() } else {
+                                if position >= clip.seconds - 0.25 { seek(0) }
+                                player.play()
+                            }
+                            playing.toggle()
+                        }.buttonStyle(MediaButtonStyle(primary: true))
+                        Button("前进15秒", systemImage: "goforward.15") { seek(position + 15) }
+                    }.buttonStyle(MediaButtonStyle()).disabled(failed)
+                }.padding(20).transition(.opacity)
             }
-            VStack(spacing:16) {
-                HStack {
-                    Button("返回",systemImage:"chevron.left"){dismiss()};Spacer()
-                    VStack {Text(clip.name).bold();Text("\(clip.date.formatted()) · \(sizeText(clip.bytes))").font(.caption2)}
-                    Spacer();Button("收藏",systemImage:favorite ? "star.fill" : "star") {
-                        if let index = store.library.clips.firstIndex(where:{$0.id == clip.id}) {store.library.clips[index].favorite = !favorite;store.save()}
-                    }.foregroundStyle(favorite ? Color.yellow : Color.white)
-                    Button("删除",systemImage:"trash"){deleting = true}
-                }.labelStyle(.iconOnly)
-                Spacer()
-                HStack {Text(position.clock);Slider(value:$position,in:0...max(1,clip.seconds)) { editing in dragging = editing;if !editing {seek(position)} };Text(clip.seconds.clock)}.font(.caption2.monospacedDigit())
-                HStack(spacing:22) {
-                    Button("后退15秒",systemImage:"gobackward.15"){seek(position-15)}
-                    Button("播放暂停",systemImage:playing ? "pause.circle.fill" : "play.circle.fill"){if playing {player.pause()} else {if position >= clip.seconds-0.25 {seek(0)};player.play()};playing.toggle()}.font(.largeTitle)
-                    Button("前进15秒",systemImage:"goforward.15"){seek(position+15)}
-                    Button("旋转",systemImage:rotate ? "rectangle.portrait" : "rectangle"){rotate.toggle()}
-                    Menu {ShareLink(item:clip.url);Button("保存到照片"){Task {await store.export(clip)}}} label:{Image(systemName:"ellipsis")}
-                }.labelStyle(.iconOnly).padding().background(.ultraThinMaterial,in:Capsule())
-            }.padding(20)
-        }.preferredColorScheme(.dark).tint(.white)
-            .task {
-                player.replaceCurrentItem(with: AVPlayerItem(url: clip.url)); player.play()
-                while !Task.isCancelled {
-                    let seconds = player.currentTime().seconds
-                    if !dragging && seconds.isFinite { position = seconds }
-                    playing = player.timeControlStatus != .paused
-                    try? await Task.sleep(for: .milliseconds(300))
-                }
-            }.onDisappear { player.pause(); player.replaceCurrentItem(with: nil) }
-            .confirmationDialog("永久删除这段录像？", isPresented: $deleting, titleVisibility: .visible) {
-                Button("删除录像", role: .destructive) { player.pause(); store.stageRemoval(clip); dismiss() }
+        }.preferredColorScheme(.dark).foregroundStyle(.white).tint(.white).statusBarHidden(!visible)
+        .accessibilityAction(.escape) { dismiss() }
+        .task {
+            let item = AVPlayerItem(url: clip.url)
+            player.replaceCurrentItem(with: item); player.play()
+            while !Task.isCancelled {
+                if item.status == .failed { failed = true; playing = false; return }
+                let seconds = player.currentTime().seconds
+                if !dragging && seconds.isFinite { position = max(0, min(seconds, clip.seconds)) }
+                playing = player.timeControlStatus != .paused
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             }
+        }
+        .onChange(of: phase) { if phase == .background { player.pause() } }
+        .onDisappear { player.pause(); player.replaceCurrentItem(with: nil) }
     }
-    func seek(_ seconds: Double) { player.seek(to: CMTime(seconds: max(0, min(clip.seconds, seconds)), preferredTimescale: 600)) }
+
+    private func seek(_ seconds: Double) {
+        position = max(0, min(clip.seconds, seconds))
+        player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+    }
 }
 
 struct SettingsView: View {
     @Environment(Recorder.self) private var store
-    @Binding var section: Int
+    @State private var section = 0
     @AppStorage("quality") private var quality = 0
     @AppStorage("auto") private var automatic = true
     @AppStorage("interval") private var interval = 30
     @AppStorage("mini") private var mini = true
     @AppStorage("liveNotify") private var liveNotify = true
+    @AppStorage("clockActivity") private var clockActivity = false
+    @AppStorage("hideClockIcon") private var hideClockIcon = false
     @State private var selectedDays = 30
     @AppStorage("split") private var split = 2.0
     @AppStorage("concurrent") private var concurrent = 2
@@ -405,18 +602,20 @@ struct SettingsView: View {
     }
     @ViewBuilder var recording: some View {
         VStack(spacing: 14) {
-            HStack { Text("默认画质"); Spacer(); Picker("画质", selection: $quality) { Text("最佳").tag(0); Text("1080p").tag(1080); Text("720p").tag(720) }.pickerStyle(.segmented).frame(maxWidth: 200) }
-            Divider(); Toggle("开播自动录制", isOn: $automatic)
+            Toggle("开播自动录制", isOn: $automatic)
+            Divider()
+            Text("默认画质").frame(maxWidth: .infinity, alignment: .leading)
+            Picker("画质", selection: $quality) { Text("最佳").tag(0); Text("1080p").tag(1080); Text("720p").tag(720) }.pickerStyle(.segmented)
         }.panel()
         adjust("检测间隔", "\(interval) 秒", Binding(get: { Double(interval) }, set: { interval = Int($0) }), 15...300, 5)
         adjust("自动分段", String(format: "%.1f GB", split), $split, 1.8...5, 0.1)
         Stepper("同时录制上限　\(concurrent)", value: $concurrent, in: 1...5).panel()
         Stepper("录制时限　\(minutes) 分钟", value: $minutes, in: 5...720, step: 5).panel()
-        Text("自动监控仅在前台执行。手动启动会申请后台时间，锁屏或切换应用仍可能中断。RTMP 直链需手动启动。").font(.footnote).foregroundStyle(.secondary)
+        Text("默认不显示实时活动，锁屏或切换应用后只能短暂续录。要继续本场录制，请在直播页点“锁屏续录”，等系统批准后再离开。系统会显示进度，仍可能提前中断。开播监控仅在前台运行。RTMP 直链需手动启动。").font(.footnote).foregroundStyle(.secondary)
     }
     func adjust(_ label: String, _ value: String, _ binding: Binding<Double>, _ range: ClosedRange<Double>, _ step: Double) -> some View {
         VStack {
-            HStack { Text(label); Spacer(); Text(value).bold().foregroundStyle(.indigo) }
+            HStack { Text(label); Spacer(); Text(value).bold().foregroundStyle(Color.oceanInk) }
             HStack {
                 Button { binding.wrappedValue = max(range.lowerBound, binding.wrappedValue - step) } label: { Image(systemName: "minus") }
                 Slider(value: binding, in: range, step: step)
@@ -462,13 +661,46 @@ struct SettingsView: View {
         VStack(spacing: 16) {
             Picker("外观", selection: $appearance) { Text("跟随系统").tag(0); Text("浅色").tag(1); Text("深色").tag(2) }.pickerStyle(.segmented)
             Toggle("小窗播放",isOn:$mini)
-            Toggle("开播通知",isOn:$liveNotify)
-            LabeledContent("随录 · 版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")
+            Toggle(isOn: $clockActivity) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("灵动岛与锁屏计时")
+                    Text("显示最早开始的录制任务已用时间，不显示主播名。计时不代表获得后台续录权限。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }.accessibilityIdentifier("clockActivity").onChange(of: clockActivity) { store.syncClock(reportFailure: true) }
+            if clockActivity { clockControls }
+            Toggle("应用内开播提醒",isOn:$liveNotify)
+            LabeledContent("时针 · 版本",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "—")
             Toggle("允许蜂窝网络", isOn: $cellular)
             Toggle("面容 ID 锁定", isOn: Binding(get: { face }, set: { value in
                 Task { if (try? await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "更改应用锁定设置")) == true { face = value } }
             }))
         }.panel()
         ShareLink(item: (["iOS " + UIDevice.current.systemVersion] + store.library.events).joined(separator: "\n")) { Label("导出录制诊断报告", systemImage: "square.and.arrow.up") }.panel()
+    }
+
+    private var clockControls: some View {
+        VStack(spacing: 10) {
+            Button { hideClockIcon.toggle() } label: {
+                HStack {
+                    if !hideClockIcon { Image(systemName: "clock").bold() }
+                    Spacer()
+                    Text("01:12:08").bold().monospacedDigit()
+                }.padding(.horizontal, 18).frame(height: 44).foregroundStyle(.orange).background(.black, in: Capsule())
+            }.buttonStyle(.plain).accessibilityLabel("计时图标").accessibilityValue(hideClockIcon ? "已隐藏" : "已显示")
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
+                let delta = value.translation
+                guard abs(delta.width) > 36, abs(delta.width) > 2 * abs(delta.height) else { return }
+                hideClockIcon = delta.width < 0
+            })
+            .onChange(of: hideClockIcon) { store.syncClock(reportFailure: true) }
+            Text(hideClockIcon ? "计时样式预览 · 右滑或轻点显示图标" : "计时样式预览 · 左滑或轻点隐藏图标")
+                .font(.caption).foregroundStyle(.secondary)
+            if store.jobs.values.contains(where: { $0.reason == nil }) {
+                Button(store.clockHidden ? "恢复本次计时" : "隐藏本次计时") { store.setClockHidden(!store.clockHidden) }
+                Text("只影响自定义计时，不会停止录制或关闭系统续录进度。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }

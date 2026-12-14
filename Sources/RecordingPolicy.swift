@@ -1,5 +1,171 @@
 import Foundation
 
+struct BackgroundTime {
+    static let title = "后台时间"
+    private var accumulated: Duration = .zero
+    private var started: ContinuousClock.Instant?
+
+    mutating func resume(at now: ContinuousClock.Instant = .now) {
+        if started == nil { started = now }
+    }
+
+    mutating func pause(at now: ContinuousClock.Instant = .now) {
+        accumulated = elapsed(at: now)
+        started = nil
+    }
+
+    private func elapsed(at now: ContinuousClock.Instant) -> Duration {
+        accumulated + (started?.duration(to: now) ?? .zero)
+    }
+
+    func display(at now: ContinuousClock.Instant = .now) -> (subtitle: String, refreshAfter: Duration) {
+        let duration = elapsed(at: now)
+        let minutes = Int(duration.components.seconds / 60)
+        let subtitle = minutes < 60 ? "\(minutes) 分钟" : "\(minutes / 60) 小时 \(minutes % 60) 分钟"
+        return (subtitle, .seconds((minutes + 1) * 60) - duration)
+    }
+}
+
+enum ChannelStatus: Equatable {
+    case pending, confirming, offline, live, liveUnavailable(String), failed(String)
+
+    var isLive: Bool {
+        switch self {
+        case .live, .liveUnavailable: return true
+        default: return false
+        }
+    }
+
+    var issue: String? {
+        switch self {
+        case .liveUnavailable(let reason), .failed(let reason): return reason
+        default: return nil
+        }
+    }
+
+    var afterOfflineReport: Self {
+        self == .confirming || self == .offline ? .offline : .confirming
+    }
+
+    var badge: String {
+        switch self {
+        case .pending: return "待检测"
+        case .confirming: return "待确认"
+        case .offline: return "未开播"
+        case .live: return "直播中"
+        case .liveUnavailable: return "直播中 · 暂不可录"
+        case .failed: return "检测失败"
+        }
+    }
+}
+
+struct ProfileSnapshot {
+    enum State { case offline, restricted, unknown, live, liveOnly }
+    let state: State
+    let playlist: String?
+    let streamName: String?
+
+    init?(page: String) {
+        guard let fields = Self.targetFields(page) else { return nil }
+        let labels = ["status", "modelStatus", "showStatus"].compactMap { key in
+            (fields[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "")
+        }
+        let live = fields["isLive"] as? Bool
+        let restricted = ["private", "group", "groupshow", "ticket", "virtualprivate", "p2p"]
+        let offline = labels.contains { ["off", "offline", "ended"].contains($0) }
+        let publicLive = labels.contains { ["live", "public", "online"].contains($0) }
+        if fields["isPrivate"] as? Bool == true || fields["privateShow"] as? Bool == true || labels.contains(where: restricted.contains) {
+            state = .restricted
+        } else if (offline && (publicLive || live == true)) || (publicLive && live == false) {
+            state = .unknown
+        } else if offline || live == false {
+            state = .offline
+        } else if publicLive && labels.allSatisfy({ ["live", "public", "online"].contains($0) }) {
+            state = .live
+        } else if labels.isEmpty && live == true {
+            state = .liveOnly
+        } else {
+            state = .unknown
+        }
+        playlist = ["hlsPlaylist", "hlsUrl", "playlistUrl"].compactMap { fields[$0] as? String }
+            .first { !$0.isEmpty }
+        streamName = fields["streamName"] as? String
+    }
+
+    private static func targetFields(_ page: String) -> [String: Any]? {
+        typealias Object = [String: Any]
+        guard let marker = page.range(of: #""viewCamBase"\s*:\s*\{"#, options: [.regularExpression, .caseInsensitive]) else {
+            guard let root = try? JSONSerialization.jsonObject(with: Data(page.utf8)) as? Object,
+                  root["viewCamBase"] == nil, root["modelStatus"] != nil || root["showStatus"] != nil || root["isLive"] != nil else { return nil }
+            return root
+        }
+        let bytes = page.utf8
+        let start = bytes.index(before: marker.upperBound)
+        var depth = 0, quoted = false, escaped = false
+        for index in bytes[start...].indices {
+            let byte = bytes[index]
+            if escaped { escaped = false; continue }
+            if quoted && byte == 92 { escaped = true; continue }
+            if byte == 34 { quoted.toggle(); continue }
+            if quoted { continue }
+            if byte == 123 { depth += 1 }
+            if byte == 125 {
+                depth -= 1
+                if depth != 0 { continue }
+                guard let camera = try? JSONSerialization.jsonObject(with: Data(bytes[start...index])) as? Object,
+                      var model = camera["model"] as? Object else { return nil }
+                for key in ["isPrivate", "privateShow"] where camera[key] as? Bool == true {
+                    model[key] = true
+                }
+                for key in ["modelStatus", "showStatus", "isLive"] {
+                    guard let value = camera[key], !(value is NSNull) else { continue }
+                    if let original = model[key] as? NSObject, !(original is NSNull), !original.isEqual(value) {
+                        return nil
+                    }
+                    model[key] = value
+                }
+                for key in ["hlsPlaylist", "hlsUrl", "playlistUrl", "streamName"] where (model[key] as? String ?? "").isEmpty {
+                    model[key] = camera[key]
+                }
+                return model
+            }
+        }
+        return nil
+    }
+}
+
+struct PreviewRetry {
+    var canRetry: Bool { attempt < 3 }
+
+    static func isTerminalFailure(_ code: Int32) -> Bool {
+        code == -2 || code == -3
+    }
+
+    private(set) var attempt = 0
+    private var playingSince: ContinuousClock.Instant?
+    private var stalledSince: ContinuousClock.Instant?
+
+    mutating func observe(advancing: Bool, at now: ContinuousClock.Instant = .now) -> Bool {
+        if advancing {
+            stalledSince = nil
+            if playingSince == nil { playingSince = now }
+            if let playingSince, now - playingSince >= .seconds(30) { attempt = 0 }
+            return false
+        }
+        playingSince = nil
+        if stalledSince == nil { stalledSince = now }
+        return now - (stalledSince ?? now) >= .seconds(12)
+    }
+
+    mutating func retry() -> Bool {
+        playingSince = nil
+        stalledSince = nil
+        guard canRetry else { return false }
+        attempt += 1
+        return true
+    }
+}
+
 struct PendingRemovals {
     private var tickets: [UUID: UUID] = [:]
     var count: Int { tickets.count }
@@ -20,8 +186,107 @@ struct PendingRemovals {
     mutating func undoAll() { tickets.removeAll() }
 }
 
+struct WriteStability {
+    private var first: ContinuousClock.Instant?
+    private var last: ContinuousClock.Instant?
+
+    mutating func advanced(at now: ContinuousClock.Instant = .now) -> Bool {
+        if let last, now - last > .seconds(12) { first = nil }
+        last = now
+        if first == nil { first = now }
+        return now - (first ?? now) >= .seconds(30)
+    }
+}
+
+struct InspectionPass {
+    private(set) var current = UUID()
+    private var invalidated = Set<UUID>()
+
+    mutating func begin() -> UUID {
+        current = UUID()
+        invalidated.removeAll(keepingCapacity: true)
+        return current
+    }
+
+    mutating func invalidate(_ id: UUID) { invalidated.insert(id) }
+
+    func accepts(_ id: UUID, pass: UUID) -> Bool {
+        current == pass && !invalidated.contains(id)
+    }
+}
+
+struct RecordingQueue {
+    private(set) var waiting: [UUID] = []
+    private var recovery: [UUID: (retryAt: ContinuousClock.Instant, deadline: ContinuousClock.Instant)] = [:]
+
+    mutating func remove(_ id: UUID) {
+        waiting.removeAll { $0 == id }
+        recovery[id] = nil
+    }
+
+    mutating func deferRecovery(_ id: UUID, deadline: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) {
+        remove(id)
+        let retryAt = now.advanced(by: .seconds(60))
+        if retryAt < deadline { recovery[id] = (retryAt, deadline) }
+    }
+
+    enum Admission: Equatable {
+        case start, resume(ContinuousClock.Instant), skip
+    }
+
+    func admission(_ id: UUID, held: Bool, now: ContinuousClock.Instant = .now) -> Admission {
+        guard held else { return .start }
+        guard let entry = recovery[id], entry.retryAt <= now, now < entry.deadline else { return .skip }
+        return .resume(entry.deadline)
+    }
+
+    mutating func order(_ ids: [UUID], pinned: Set<UUID>, held: Set<UUID> = [], now: ContinuousClock.Instant = .now) -> [UUID] {
+        let eligible = Set(ids)
+        waiting.removeAll { !eligible.contains($0) }
+        recovery = recovery.filter { eligible.contains($0.key) && now < $0.value.deadline }
+        var seen = Set(waiting)
+        let candidates = waiting + ids.filter { seen.insert($0).inserted }
+        var priority: [UUID] = [], regular: [UUID] = [], monitorOnly: [UUID] = []
+        for id in candidates {
+            if admission(id, held: held.contains(id), now: now) == .skip { monitorOnly.append(id) }
+            else if pinned.contains(id) { priority.append(id) }
+            else { regular.append(id) }
+        }
+        return priority + regular + monitorOnly
+    }
+
+    mutating func enqueue(_ id: UUID) {
+        if !waiting.contains(id) { waiting.append(id) }
+    }
+
+    mutating func dequeue(_ id: UUID) { waiting.removeAll { $0 == id } }
+}
+
 enum RecordingPolicy {
+    static func limit(_ value: Int) -> Int { min(5, max(1, value)) }
+
+    static func confirmedMissing(_ error: Error) -> Bool {
+        guard let error = error as? CocoaError else { return false }
+        return error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile
+    }
+
+    static func validMedia(playable: Bool, duration: Double, audio: Double, video: Double, bytes: Int) -> Bool {
+        playable && bytes > 0 && [duration, audio, video].allSatisfy { $0.isFinite && $0 > 0 }
+    }
+
+    static func shouldFinishInBackground(continued: Bool, expired: Bool, timeRemaining: Double) -> Bool {
+        !continued && (expired || timeRemaining <= 8)
+    }
+
     static let delays = [2, 4, 8, 30, 60, 120]
+
+    enum Retry: Equatable { case stop, reconnect(Int), deferRecovery }
+
+    static func retry(transient: Bool, attempts: Int, automatic: Bool) -> Retry {
+        guard transient else { return .stop }
+        if delays.indices.contains(attempts) { return .reconnect(delays[attempts]) }
+        return automatic ? .deferRecovery : .stop
+    }
 
     enum Decision: Equatable { case stop, wait, connect }
 

@@ -1,11 +1,22 @@
 set -euo pipefail
 mode="${1:-check}"
 case "$mode" in
-  check|simulator|ipa) ;;
-  *) echo 'Usage: bash build.sh [check|simulator|ipa]' >&2; exit 2 ;;
+  validate|check|simulator|ipa) ;;
+  *) echo 'Usage: bash build.sh [validate|check|simulator|ipa]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")"
 root="$PWD"
+if [ "$mode" = validate ]; then
+  for tool in swiftc xcrun xcodebuild xcodegen; do
+    command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
+  done
+  mkdir -p build
+  swiftc Sources/RecordingPolicy.swift Tests/main.swift -o build/check-policy
+  ./build/check-policy
+  bash build.sh check
+  bash build.sh simulator
+  exit 0
+fi
 sdk=iphoneos
 target=arm64-apple-ios26.0
 prefix="$root/vendor"

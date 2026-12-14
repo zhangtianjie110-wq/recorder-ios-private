@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import LocalAuthentication
-import UserNotifications
 
 extension Color {
     static let ocean = Color(red: 30/255, green: 64/255, blue: 175/255)
@@ -18,13 +17,38 @@ extension View {
             .shadow(color: .black.opacity(0.05), radius: 12, y: 6)
     }
     func backdrop() -> some View {
-        background { LinearGradient(colors: [Color(.systemBackground), Color.blue.opacity(0.12), Color(.systemBackground)], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea() }
+        background {
+            ZStack {
+                Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(red: 0.04, green: 0.06, blue: 0.12, alpha: 1) : UIColor(red: 0.976, green: 0.982, blue: 0.995, alpha: 1) })
+                RadialGradient(colors: [.gray.opacity(0.18), .clear], center: .topLeading, startRadius: 0, endRadius: 310)
+                RadialGradient(colors: [.blue.opacity(0.13), .clear], center: UnitPoint(x: 0.9, y: 0.68), startRadius: 0, endRadius: 260)
+            }.ignoresSafeArea()
+        }
     }
 }
 
 @main struct RecorderApp: App {
     @State private var store = Recorder()
     var body: some Scene { WindowGroup { Root().environment(store) } }
+}
+
+private struct LaunchBrand: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let dark = scheme == .dark
+        ZStack {
+            (dark ? Color(red: 11/255, green: 16/255, blue: 32/255) : Color(red: 251/255, green: 252/255, blue: 254/255))
+            RadialGradient(colors: [Color(red: 253/255, green: 230/255, blue: 138/255).opacity(dark ? 0.15 : 0.35), .clear], center: UnitPoint(x: 0.16, y: 0.08), startRadius: 24, endRadius: 255)
+            RadialGradient(colors: [Color(red: 249/255, green: 115/255, blue: 22/255).opacity(dark ? 0.18 : 0.25), .clear], center: UnitPoint(x: 0.85, y: 0.69), startRadius: 20, endRadius: 260)
+            VStack(spacing: 18) {
+                Image("Brand").resizable().frame(width: 112, height: 112).clipShape(RoundedRectangle(cornerRadius: 25))
+                    .shadow(color: .black.opacity(0.22), radius: 15, y: 6).accessibilityHidden(true)
+                Text("时针").font(.system(size: 30, weight: .bold)).tracking(3.6)
+            }
+        }.ignoresSafeArea().overlay(alignment: .bottom) {
+            Text("准点不错过").font(.footnote).tracking(2.6).foregroundStyle(.secondary).padding(.bottom, 26)
+        }
+    }
 }
 
 struct Root: View {
@@ -34,11 +58,11 @@ struct Root: View {
     @AppStorage("face") private var face = false
     @AppStorage("interval") private var interval = 30
     @AppStorage("auto") private var automatic = true
+    @AppStorage("concurrent") private var concurrentLimit = 2
     @AppStorage("quality") private var quality = 0
     @AppStorage("cellular") private var cellular = false
     @State private var unlocked = false
     @State private var tab = 0
-    @State private var section = 0
     @State private var showNotices = false
     @State private var playing: Clip?
     @State private var adding = false
@@ -47,16 +71,18 @@ struct Root: View {
     @State private var splash = true
     @AppStorage("mini") private var allowMini = true
     private struct MonitorKey: Equatable {
+        let refreshID: UUID
         let enabled: Bool
         let interval: Int
         let automatic: Bool
+        let concurrentLimit: Int
         let quality: Int
         let cellular: Bool
         let channels: [Channel]
     }
     private var monitorKey: MonitorKey {
-        MonitorKey(enabled: phase == .active && (!face || unlocked) && store.permitted,
-                   interval: interval, automatic: automatic, quality: quality, cellular: cellular,
+        MonitorKey(refreshID: store.refreshID, enabled: phase == .active && (!face || unlocked) && store.permitted,
+                   interval: interval, automatic: automatic, concurrentLimit: concurrentLimit, quality: quality, cellular: cellular,
                    channels: store.library.channels)
     }
     private var tabs: some View {
@@ -66,7 +92,7 @@ struct Root: View {
                     .tint(.ocean)
             }
             Tab("图库", systemImage: "photo", value: 1) { Gallery(playing: $playing) { tab = 0; adding = true }.tint(.ocean) }
-            Tab("设置", systemImage: "gearshape", value: 2) { SettingsView(section: $section).tint(.ocean) }
+            Tab("设置", systemImage: "gearshape", value: 2) { SettingsView().tint(.ocean) }
         }
         .tint(.oceanInk)
         .overlay {
@@ -79,16 +105,8 @@ struct Root: View {
             if let live, !store.library.channels.contains(where: { $0.id == live.id && $0.url == live.url }) { self.live = nil }
         }
         .onChange(of: playing?.id) { if playing != nil { live = nil } }
-        .sheet(isPresented: $showNotices) {
-            Notices { item, galleryOnly in
-                showNotices = false
-                if let id = item.clip {
-                    tab = 1; if !galleryOnly { playing = store.availableClip(id) }
-                } else if let source = store.library.channels.first(where: { $0.id == item.channel }) { tab = 0; mini = false; live = source }
-                else { tab = 2; section = 1 }
-            }
-        }
-        .fullScreenCover(item: $playing) { clip in PlayerPage(clip: clip) }
+        .fullScreenCover(isPresented: $showNotices) { Notices().privacyShield() }
+        .fullScreenCover(item: $playing) { clip in PlayerPage(clip: clip).privacyShield() }
     }
     var body: some View {
         tabs
@@ -97,29 +115,28 @@ struct Root: View {
             if face && !unlocked {
                 ZStack {
                     Color(.systemBackground).ignoresSafeArea()
-                    Button("解锁随录", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
+                    Button("解锁时针", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
                 }
             }
         }
         .overlay {
             if splash {
-                ZStack {
-                    Color(.systemBackground).ignoresSafeArea()
-                    VStack(spacing: 14) {
-                        Image("Brand").resizable().frame(width: 104, height: 104).clipShape(RoundedRectangle(cornerRadius: 24))
-                        Text("随录").font(.largeTitle.bold())
-                        Text("直播开播自动录制").foregroundStyle(.secondary)
-                    }
-                }.task { try? await Task.sleep(for: .milliseconds(550)); splash = false }
+                LaunchBrand()
+                .task { try? await Task.sleep(for: .milliseconds(550)); splash = false }
             }
         }
-        .alert("随录", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
+        .privacyShield()
+        .alert("时针", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
             Button("知道了") { store.warning = nil }
         } message: { Text(store.warning ?? "") }
         .onChange(of: phase, initial: true) { _, value in
             if !store.jobs.isEmpty { store.log(value == .active ? "前台" : value == .background ? "后台" : "暂时离开") }
-            if value == .background { live = nil }; if value == .background && face { unlocked = false; showNotices = false; playing = nil }
-            if value == .active { store.storage() }
+            if value == .background {
+                live = nil
+                store.prepareToSuspend()
+                if face { unlocked = false; showNotices = false; playing = nil }
+            }
+            if value == .active { store.resumeForeground(); store.storage() }
         }
         .onChange(of: cellular) { store.enforceNetwork() }
         .onChange(of: face) { unlocked = false }
@@ -130,7 +147,7 @@ struct Root: View {
         while !Task.isCancelled {
             let started = ContinuousClock.now
             await store.check()
-            let remaining = Duration.seconds(max(15, interval)) - started.duration(to: .now)
+            let remaining = Duration.seconds(min(300, max(15, interval))) - started.duration(to: .now)
             do { try await Task.sleep(for: max(.seconds(2), remaining)) } catch { return }
         }
     }
@@ -188,7 +205,8 @@ struct Home: View {
     @State private var filter = 0
     @State private var selected: Channel?
     @State private var editing: Channel?
-    @State private var linkFirst = false
+    @State private var feedback: String?
+    @State private var issue: Channel?
     @State private var deleting: Channel?
     @State private var archived = false
     @AppStorage("auto") private var automatic = true
@@ -199,11 +217,11 @@ struct Home: View {
     }
     func accepts(_ channel: Channel, _ index: Int) -> Bool {
         let busy = store.jobs[channel.id] != nil
-        let online = store.online.contains(channel.id) || busy
+        let status = store.status(channel.id)
         switch index {
-        case 1: return online
+        case 1: return status.isLive || busy
         case 2: return busy
-        case 3: return !online && !channel.direct
+        case 3: return !busy && !channel.direct && status == .offline
         default: return true
         }
     }
@@ -248,26 +266,46 @@ struct Home: View {
                                 Poster(channel:channel).aspectRatio(0.73,contentMode:.fit)
                                 HStack(spacing:3) { if channel.pinned == true { Image(systemName:"pin.fill").foregroundStyle(Color.oceanInk) }; Text(channel.name).lineLimit(1) }.font(.caption.bold())
                             }.opacity(store.permitted ? 1 : 0.5).contentShape(Rectangle())
-                            .onLongPressGesture { UIImpactFeedbackGenerator(style:.light).impactOccurred();selected = channel }
-                            .onTapGesture {
+                            .anchorPreference(key: PosterBounds.self, value: .bounds) { [channel.id: $0] }
+                            .gesture(LongPressGesture(minimumDuration: 0.5).exclusively(before: TapGesture()).onEnded { gesture in
+                                if case .first = gesture { UIImpactFeedbackGenerator(style:.light).impactOccurred(); selected = channel; return }
                                 if archived { update(channel) { $0.saved = false };archived = false }
-                                else if channel.direct || accepts(channel,1) { preview(channel) }
-                                else if store.states[channel.id] == "未开播" {store.warning = store.defaults.bool(forKey:"auto") ? "开播后会自动录制" : "主播暂未开播"}
-                                else { store.warning = store.states[channel.id] ?? "等待开播检测" }
-                            }
+                                else if channel.missingAddress { editing = channel }
+                                else if channel.direct || store.jobs[channel.id] != nil || store.status(channel.id) == .live { preview(channel) }
+                                else if store.status(channel.id).issue != nil { issue = channel }
+                                else if store.status(channel.id) == .offline { feedback = automatic ? "开播后会自动录制" : "主播暂未开播" }
+                                else { feedback = store.permitted ? "正在确认直播状态" : "等待可用网络" }
+                            })
+                            .accessibilityElement(children: .combine).accessibilityAddTraits(.isButton)
+                            .accessibilityAction(named: "主播操作") { selected = channel }
                         }
                     }
                 }.scrollDismissesKeyboard(.immediately)
             }
         }.padding(.horizontal,20).padding(.top,12).backdrop()
-        .sheet(isPresented:$adding) { ChannelForm(existing:nil, seed:query, linkFirst:true, done:{query = "";filter = 0;archived = false}, remove:{}).presentationDetents([.medium,.large]) }
-        .overlay {
-            if let selected { menu(selected) }
-            if let editing { ModalCard(close:{self.editing = nil}) { ChannelForm(existing:editing,seed:"",linkFirst:linkFirst,done:{self.editing = nil},remove:{deleting = editing}) } }
+        .sheet(isPresented:$adding) { ChannelForm(existing:nil, seed:query, done:{query = "";filter = 0;archived = false}).presentationDetents([.medium,.large]).privacyShield() }
+        .overlayPreferenceValue(PosterBounds.self) { bounds in
+            if let selected, let anchor = bounds[selected.id] {
+                GeometryReader { proxy in menu(selected, rect: proxy[anchor], size: proxy.size) }
+            }
         }
+        .overlay {
+            if let editing { ModalCard(close:{self.editing = nil}) { ChannelForm(existing:editing,seed:"",cancel:{self.editing = nil},done:{self.editing = nil; feedback = "已保存"}) } }
+        }
+        .overlay(alignment: .top) {
+            if let feedback {
+                Text(feedback).font(.subheadline.bold()).padding(12).background(.regularMaterial, in: Capsule()).padding(.top, 48).allowsHitTesting(false)
+                    .task(id: feedback) { do { try await Task.sleep(for: .seconds(1.6)); self.feedback = nil } catch {} }
+            }
+        }
+        .alert("检测提示", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } }), presenting: issue) { channel in
+            Button("重新检测") { store.retry(channel.id) }.disabled(!store.permitted)
+            Button("编辑") { editing = channel }
+            Button("取消", role: .cancel) {}
+        } message: { channel in Text(store.status(channel.id).issue ?? "请稍后重试") }
         .alert("删除主播？已保存的录像不会删除。",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting = nil}})) {
             Button("删除",role:.destructive) {
-                if let deleting, store.jobs[deleting.id] == nil { store.library.channels.removeAll { $0.id == deleting.id };store.online.remove(deleting.id);store.save();editing = nil;selected = nil }
+                if let deleting, store.jobs[deleting.id] == nil { store.library.channels.removeAll { $0.id == deleting.id };store.resetStatus(deleting.id);store.save();editing = nil;selected = nil }
             }
             Button("取消",role:.cancel) {}
         }
@@ -297,20 +335,52 @@ struct Home: View {
     func update(_ channel:Channel, change:(inout Channel)->Void) {
         if let index = store.library.channels.firstIndex(where:{$0.id == channel.id}) {change(&store.library.channels[index]);store.save()}
     }
-    func menu(_ channel: Channel) -> some View {
-        let total = store.library.clips.filter { $0.source == channel.id && Calendar.current.isDateInToday($0.date) }.reduce(Int64(0)) {$0 + $1.bytes}
-        return ModalCard(close:{selected = nil}) {
-            Poster(channel:channel).frame(height:190).overlay(alignment:.bottomLeading){Text(channel.name).bold().padding()}
-            HStack {Text(channel.handle);Spacer();Text("今日已录 \(sizeText(total))")}.font(.caption).foregroundStyle(.secondary)
-            HStack {
-                action("编辑","pencil") {linkFirst = false;editing = channel;selected = nil}
-                action("改链接","link") {linkFirst = true;editing = channel;selected = nil}
-                action(channel.pinned == true ? "取消置顶" : "置顶","pin") {update(channel){$0.pinned = $0.pinned != true};selected = nil}
-                action("删除","trash"){deleting = channel}.foregroundStyle(.red).disabled(store.jobs[channel.id] != nil)
+    func menu(_ channel: Channel, rect: CGRect, size: CGSize) -> some View {
+        let width = min(292, size.width - 16)
+        let center = min(size.width - width / 2 - 8, max(width / 2 + 8, rect.midX))
+        let above = rect.minY > 76
+        let busy = store.jobs[channel.id] != nil
+        return ZStack {
+            Rectangle().fill(.ultraThinMaterial).overlay(.black.opacity(0.24)).ignoresSafeArea().onTapGesture { selected = nil }
+            VStack(alignment: .leading, spacing: 6) {
+                Poster(channel: channel).aspectRatio(0.73, contentMode: .fit)
+                Text(channel.name).font(.caption.bold()).lineLimit(1)
+            }.frame(width: rect.width, height: rect.height).scaleEffect(1.06).shadow(radius: 12)
+                .position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
+            HStack(spacing: 0) {
+                Button("编辑", systemImage: "pencil") { editing = channel; selected = nil }.disabled(busy)
+                Divider().frame(height: 18)
+                Button(channel.pinned == true ? "取消置顶" : "置顶", systemImage: "pin.fill") {
+                    update(channel) { $0.pinned = $0.pinned != true }; selected = nil
+                }
+                Divider().frame(height: 18)
+                Button("删除", systemImage: "trash", role: .destructive) { deleting = channel }.disabled(busy).tint(.red)
+            }.labelStyle(.titleAndIcon).font(.subheadline.bold()).buttonStyle(.borderless)
+                .buttonSizing(.flexible).frame(width: width, height: 50).background(.regularMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+                .position(x: center, y: above ? rect.minY - 46 : rect.maxY + 46)
+        }.accessibilityAction(.escape) { selected = nil }
+    }
+}
+
+private struct PosterBounds: PreferenceKey {
+    static let defaultValue: [UUID: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [UUID: Anchor<CGRect>], nextValue: () -> [UUID: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct PrivacyShield: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    func body(content: Content) -> some View {
+        content.overlay {
+            if phase != .active {
+                Color(.systemBackground).ignoresSafeArea().overlay { Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(.secondary) }
             }
         }
     }
-    func action(_ title:String,_ icon:String,run:@escaping ()->Void)->some View {
-        Button(action:run){VStack { Image(systemName:icon);Text(title).font(.caption.bold()) }.frame(maxWidth:.infinity).padding(.vertical,12).background(.secondary.opacity(0.1),in:RoundedRectangle(cornerRadius:14))}.buttonStyle(.plain)
-    }
+}
+
+extension View {
+    func privacyShield() -> some View { modifier(PrivacyShield()) }
 }
