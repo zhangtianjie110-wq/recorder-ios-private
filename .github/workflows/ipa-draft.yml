@@ -22,7 +22,16 @@ jobs:
         run: |
           swiftc Sources/RecordingPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/check-policy"
           "$RUNNER_TEMP/check-policy"
-      - run: brew install xcodegen
+      - name: Install verified XcodeGen 2.49.0
+        timeout-minutes: 3
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 --max-time 50 -o xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          echo 'ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          ./xcodegen/bin/xcodegen --version
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - run: bash build.sh ipa
       - name: Verify archive and attach to unpublished draft
         env:
