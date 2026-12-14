@@ -1,21 +1,30 @@
 set -euo pipefail
 mode="${1:-check}"
 case "$mode" in
-  check|ipa) ;;
-  *) echo 'Usage: bash build.sh [check|ipa]' >&2; exit 2 ;;
+  check|simulator|ipa) ;;
+  *) echo 'Usage: bash build.sh [check|simulator|ipa]' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")"
 root="$PWD"
-export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-if [ ! -f vendor/lib/libavformat.a ]; then
-  mkdir -p build
-  cd build
+sdk=iphoneos
+target=arm64-apple-ios26.0
+prefix="$root/vendor"
+if [ "$mode" = simulator ]; then
+  sdk=iphonesimulator
+  target=arm64-apple-ios26.0-simulator
+  prefix="$root/build/simulator-vendor"
+fi
+SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
+export SDKROOT
+if [ ! -f "$prefix/lib/libavformat.a" ]; then
+  mkdir -p "build/$sdk"
+  cd "build/$sdk"
   curl --fail --location --retry 3 https://ffmpeg.org/releases/ffmpeg-8.0.4.tar.bz2 -o ffmpeg.tar.bz2
   tar -xjf ffmpeg.tar.bz2
   cd ffmpeg-8.0.4
-  ./configure --prefix="$root/vendor" --enable-cross-compile --target-os=darwin --arch=arm64 \
-    --cc="$(xcrun --sdk iphoneos -f clang)" --sysroot="$SDKROOT" --disable-autodetect \
-    --extra-cflags='-target arm64-apple-ios26.0' --extra-ldflags='-target arm64-apple-ios26.0' \
+  ./configure --prefix="$prefix" --enable-cross-compile --target-os=darwin --arch=arm64 \
+    --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$SDKROOT" --disable-autodetect \
+    --extra-cflags="-target $target" --extra-ldflags="-target $target" \
     --disable-programs --disable-doc --disable-debug --disable-everything --disable-avdevice \
     --disable-swscale --disable-swresample --disable-avfilter --enable-securetransport \
     --enable-protocol=file,https,tls,tcp,rtmp,rtmps,http --enable-demuxer=hls,mov,mpegts,flv,aac \
@@ -25,6 +34,41 @@ if [ ! -f vendor/lib/libavformat.a ]; then
 fi
 unset SDKROOT
 xcodegen generate
+if [ "$mode" = simulator ]; then
+  xcodebuild -project Recorder.xcodeproj -scheme Recorder -configuration Debug \
+    -destination 'generic/platform=iOS Simulator' -derivedDataPath build/simulator \
+    ARCHS=arm64 HEADER_SEARCH_PATHS="$prefix/include" LIBRARY_SEARCH_PATHS="$prefix/lib" build
+  device_spec=$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+choices = []
+for runtime, devices in json.load(sys.stdin)["devices"].items():
+    if ".iOS-" not in runtime: continue
+    version = tuple(map(int, runtime.split(".iOS-")[-1].split("-")))
+    if version < (26,): continue
+    for device in devices:
+        if device["name"].startswith("iPhone") and device.get("deviceTypeIdentifier"):
+            choices.append(("Air" in device["name"], version, device["deviceTypeIdentifier"], runtime))
+if not choices: sys.exit("No available iPhone runtime for iOS 26+")
+print(*max(choices)[2:])')
+  read -r model runtime <<< "$device_spec"
+  echo "Simulator: $model $runtime"
+  device=$(xcrun simctl create "Recorder validation" "$model" "$runtime")
+  trap 'xcrun simctl shutdown "$device" || true; xcrun simctl delete "$device" || true' EXIT
+  xcrun simctl bootstatus "$device" -b
+  xcrun simctl install "$device" build/simulator/Build/Products/Debug-iphonesimulator/Recorder.app
+  for appearance in light dark; do
+    xcrun simctl ui "$device" appearance "$appearance"
+    launch=$(xcrun simctl launch --terminate-running-process "$device" app.personal.localrecorder)
+    pid=${launch##*: }
+    [[ "$pid" =~ ^[0-9]+$ ]]
+    sleep 8
+    kill -0 "$pid"
+    xcrun simctl io "$device" screenshot "build/home-$appearance.png"
+    test -s "build/home-$appearance.png"
+  done
+  echo 'Simulator launch checks passed; IPA packaging skipped.'
+  exit 0
+fi
 xcodebuild -project Recorder.xcodeproj -scheme Recorder -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/device CODE_SIGNING_ALLOWED=NO build
 if [ "$mode" = check ]; then
   echo 'Device build passed; IPA packaging skipped.'
