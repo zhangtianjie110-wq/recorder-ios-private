@@ -105,10 +105,16 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         if ((track != video && track != audio) || packet->dts == AV_NOPTS_VALUE) continue;
         AVRational base = input->streams[track]->time_base;
         int64_t stamp = av_rescale_q(packet->dts, base, AV_TIME_BASE_Q);
-#ifdef TRACE_SPLITS
-        if (limit == 1024 && track == audio && (origin == AV_NOPTS_VALUE || stamp < origin))
-            fprintf(stderr, "Early AAC: %lld origin: %lld\n", (long long)stamp, (long long)origin);
-#endif
+        if (track == audio) {
+            int rate = input->streams[audio]->codecpar->sample_rate;
+            int64_t boundary = split_at != AV_NOPTS_VALUE ? split_at : origin;
+            if (rate > 0 && boundary != AV_NOPTS_VALUE && stamp < boundary && stamp >= boundary - AV_TIME_BASE / rate) {
+                int64_t aligned = av_rescale_q(boundary, AV_TIME_BASE_Q, base);
+                if (packet->pts != AV_NOPTS_VALUE) packet->pts += aligned - packet->dts;
+                packet->dts = aligned;
+                stamp = boundary;
+            }
+        }
         if (split_at != AV_NOPTS_VALUE && (track == video || stamp >= split_at)) {
             unsigned slot = (capture->head + capture->count) % 32;
             capture->ahead[slot] = av_packet_clone(packet);

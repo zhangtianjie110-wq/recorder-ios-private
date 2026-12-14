@@ -25,7 +25,7 @@ def fixture(container):
 def native_library(folder):
     target = folder / 'capture.so'
     source = Path(__file__).parent / 'Sources' / 'Media.c'
-    command('cc', '-std=c11', '-DTRACE_SPLITS', '-shared', '-fPIC', str(source), '-lavformat', '-lavcodec',
+    command('cc', '-std=c11', '-shared', '-fPIC', str(source), '-lavformat', '-lavcodec',
             '-lavutil', '-o', str(target))
     lib = ct.CDLL(str(target))
     lib.capture_create.restype = ct.c_void_p
