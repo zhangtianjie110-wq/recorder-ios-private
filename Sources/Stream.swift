@@ -7,15 +7,8 @@ struct StreamIssue: LocalizedError {
 }
 
 struct Playlist {
-    struct Part {
-        let number: Int
-        let url: URL
-        let duration: Double
-        let header: URL
-        let discontinuity: Bool
-    }
     var variants: [(height: Int, url: URL)] = []
-    var parts: [Part] = []
+    var hasMedia = false
     var ended = false
 
     init(_ data: Data, base: URL) throws {
@@ -29,11 +22,8 @@ struct Playlist {
             }
             return url
         }
-        var sequence = 0
         var duration: Double?
-        var header: URL?
         var height: Int?
-        var discontinuity = false
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
                 let resolution = line.components(separatedBy: "RESOLUTION=").dropFirst().first?.split(separator: ",").first
@@ -41,7 +31,6 @@ struct Playlist {
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
                 guard let value = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)), value >= 0,
                       value < Int.max - lines.count else { throw StreamIssue("分片序号无效") }
-                sequence = value
             } else if line.hasPrefix("#EXT-X-KEY:"), line != "#EXT-X-KEY:METHOD=NONE" {
                 throw StreamIssue("不支持加密或受保护的媒体")
             } else if line.contains("BYTERANGE") || line.hasPrefix("#EXT-X-SKIP:") {
@@ -50,27 +39,39 @@ struct Playlist {
                 guard let value = line.components(separatedBy: "URI=\"").dropFirst().first?.split(separator: "\"").first else {
                     throw StreamIssue("缺少初始化片段")
                 }
-                header = try link(String(value))
+                _ = try link(String(value))
             } else if line.hasPrefix("#EXTINF:") {
                 duration = Double(line.dropFirst(8).split(separator: ",").first ?? "")
             } else if line == "#EXT-X-ENDLIST" { ended = true }
-            else if line == "#EXT-X-DISCONTINUITY" { discontinuity = true }
             else if !line.isEmpty && !line.hasPrefix("#") {
                 if let size = height {
                     variants.append((size, try link(line)))
                     height = nil
                 } else {
-                guard let seconds = duration, seconds.isFinite, seconds > 0, seconds <= 600 else {
-                    throw StreamIssue("播放列表分片时长无效")
+                    guard let seconds = duration, seconds.isFinite, seconds > 0, seconds <= 600 else {
+                        throw StreamIssue("播放列表分片时长无效")
                     }
-                    parts.append(Part(number: sequence, url: try link(line), duration: seconds, header: header ?? base, discontinuity: discontinuity))
-                    sequence += 1
+                    _ = try link(line)
+                    hasMedia = true
                     duration = nil
-                    discontinuity = false
                 }
             }
         }
     }
+}
+
+private final class DownloadLimit: NSObject, URLSessionDownloadDelegate {
+    let limit: Int64
+    init(_ limit: Int) { self.limit = Int64(limit); super.init() }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {}
 }
 
 actor StreamReader {
@@ -81,12 +82,13 @@ actor StreamReader {
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 35
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
         session = URLSession(configuration: config)
     }
     deinit { session.invalidateAndCancel() }
 
     func load(_ address: URL, limit: Int = 32_000_000) async throws -> Data {
-        let (file, response) = try await session.download(from: address)
+        let (file, response) = try await session.download(from: address, delegate: DownloadLimit(limit))
         defer { try? FileManager.default.removeItem(at: file) }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url?.scheme == "https" else { throw StreamIssue("来源不可用，请检查授权及链接有效期") }
@@ -139,7 +141,7 @@ actor StreamReader {
         }
         let (media, playlist) = try await resolve(address, quality: quality)
         if playlist.ended { return nil }
-        guard !playlist.parts.isEmpty else { throw StreamIssue("等待媒体分片") }
+        guard playlist.hasMedia else { throw StreamIssue("等待媒体分片") }
         return media
     }
 }
