@@ -40,6 +40,7 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     AVBSFContext *aac = NULL;
     int result = -1, ready = 0, video = -1, audio = -1;
     int64_t origin = AV_NOPTS_VALUE;
+    int64_t payload_bytes = 0;
     if (!input || !packet || atomic_load(&capture->cancelled)) goto cleanup;
     capture->activity = av_gettime_relative();
     capture->deadline = capture->activity + (int64_t)(duration * 1000000);
@@ -104,7 +105,8 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
             if (av_bsf_send_packet(aac, packet) < 0 || av_bsf_receive_packet(aac, packet) < 0) goto cleanup;
         }
         if (track == video && (packet->flags & AV_PKT_FLAG_KEY) &&
-            (capture_size(capture) >= limit || (preview && stamp - origin >= 4000000))) {
+            (payload_bytes >= limit || output->pb->bytes_written >= limit ||
+             (preview && stamp - origin >= 4000000))) {
             result = 1;
             break;
         }
@@ -114,7 +116,9 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         packet->stream_index = track == video ? 0 : 1;
         av_packet_rescale_ts(packet, base, output->streams[packet->stream_index]->time_base);
         packet->pos = -1;
+        int packet_size = packet->size;
         if (av_interleaved_write_frame(output, packet) < 0 || output->pb->error < 0) break;
+        payload_bytes += packet_size;
         if (preview && output->pb->bytes_written > limit * 2) break;
         if (track == video) {
             capture->activity = av_gettime_relative();
