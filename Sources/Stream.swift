@@ -4,10 +4,15 @@ struct StreamIssue: LocalizedError {
     let message: String
     let profileLive: Bool
     let transient: Bool
-    init(_ message: String, profileLive: Bool = false, transient: Bool = false) {
+    let roomStatus: ChannelStatus?
+    static let pendingMedia = StreamIssue("主页已开播，等待可用的直播源", profileLive: true, roomStatus: .waitingForStream)
+    static let advertOnly = StreamIssue("只收到广告，尚未取得直播画面", profileLive: true, roomStatus: .advertOnly)
+    static let verification = StreamIssue("请在官方网页完成年龄验证", roomStatus: .verificationRequired)
+    init(_ message: String, profileLive: Bool = false, transient: Bool = false, roomStatus: ChannelStatus? = nil) {
         self.message = message
         self.profileLive = profileLive
         self.transient = transient
+        self.roomStatus = roomStatus
     }
     var errorDescription: String? { message }
 
@@ -28,11 +33,15 @@ struct Playlist {
     var variants: [HLSVariant] = []
     var hasMedia = false
     var ended = false
+    let advertOnly: Bool
 
     init(_ data: Data, base: URL) throws {
-        let lines = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
+        if lines.first != "#EXTM3U", ProfileSnapshot.requiresAgeVerification(text) { throw StreamIssue.verification }
         guard lines.first == "#EXTM3U" else { throw StreamIssue("需要 HLS 播放列表，不支持主播网页") }
+        advertOnly = HLSVariant.isAdvertOnly(lines)
         func link(_ value: String) throws -> URL {
             guard let url = URL(string: value, relativeTo: base)?.absoluteURL,
                   url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else {
@@ -138,23 +147,34 @@ actor StreamReader {
         return (media.url, try Playlist(media.data, base: media.url))
     }
 
+    private func publicProfile(_ address: URL) async throws -> (ProfileSnapshot, String)? {
+        let response = try await load(ProfileSnapshot.request(for: address), limit: 6_000_000)
+        let source = String(decoding: response.data, as: UTF8.self)
+        guard let profile = ProfileSnapshot(page: source) else {
+            if ProfileSnapshot.requiresAgeVerification(source) { throw StreamIssue.verification }
+            throw StreamIssue("主页未返回可识别的主播信息，请检查主页链接", roomStatus: .pending)
+        }
+        switch profile.state {
+        case .offline: return nil
+        case .restricted(let kind): throw StreamIssue("\(kind.displayName)，等待恢复公开", roomStatus: .restricted(kind))
+        case _ where ProfileSnapshot.requiresAgeVerification(source): throw StreamIssue.verification
+        case .unknown: throw StreamIssue("主页的开播信息不完整或相互矛盾，请重新检测", roomStatus: .pending)
+        case .liveOnly: throw StreamIssue("主页显示已开播，但无法确认是否为公开直播", profileLive: true, roomStatus: .pending)
+        case .live: return (profile, source)
+        }
+    }
+
+    func roomStatus(_ address: URL) async -> ChannelStatus {
+        do { return try await publicProfile(address) == nil ? .confirming : .live }
+        catch { return StreamIssue.inspection(error).roomStatus ?? .pending }
+    }
+
     func inspect(_ channel: Channel, quality: Int) async throws -> URL? {
         guard !channel.missingAddress else { throw StreamIssue("请更新授权地址") }
         if channel.direct { return channel.url }
         var address = channel.url
         if channel.profile {
-            let response = try await load(ProfileSnapshot.request(for: address), limit: 6_000_000)
-            let source = String(decoding: response.data, as: UTF8.self)
-            guard let profile = ProfileSnapshot(page: source) else {
-                throw StreamIssue("主页未返回可识别的主播信息，请检查主页链接")
-            }
-            switch profile.state {
-            case .offline: return nil
-            case .restricted: throw StreamIssue("该场直播不是公开直播，不支持录制")
-            case .unknown: throw StreamIssue("主页的开播信息不完整或相互矛盾，请重新检测")
-            case .liveOnly: throw StreamIssue("主页显示已开播，但无法确认是否为公开直播", profileLive: true)
-            case .live: break
-            }
+            guard let (profile, source) = try await publicProfile(address) else { return nil }
             func field(_ pattern: String, in text: String) -> String? {
                 guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
                       let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
@@ -170,7 +190,8 @@ actor StreamReader {
                     .replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&")
                 link = template.replacingOccurrences(of: "{cdnHost}", with: host).replacingOccurrences(of: "{streamName}", with: stream).replacingOccurrences(of: "{suffix}", with: "_auto")
             }
-            guard let link, let media = URL(string: link), media.scheme == "https", media.host != nil,
+            guard let link, !link.isEmpty else { throw StreamIssue.pendingMedia }
+            guard let media = URL(string: link), media.scheme == "https", media.host != nil,
                   media.user == nil, media.password == nil, media.pathExtension.lowercased() == "m3u8" else {
                 throw StreamIssue("主页未提供有效的公开 HLS 播放地址", profileLive: true)
             }
@@ -178,6 +199,10 @@ actor StreamReader {
         }
         do {
             let (media, playlist) = try await resolve(address, quality: quality)
+            if channel.profile && playlist.advertOnly { throw StreamIssue.advertOnly }
+            if channel.profile && !playlist.ended && !playlist.hasMedia {
+                throw StreamIssue.pendingMedia
+            }
             if playlist.ended {
                 if channel.profile { throw StreamIssue("主页显示已开播，但当前播放列表已结束", transient: true) }
                 return nil
@@ -186,6 +211,7 @@ actor StreamReader {
             return media
         } catch {
             let issue = StreamIssue.inspection(error)
+            if channel.profile && issue.roomStatus != nil { throw issue }
             throw StreamIssue(issue.message, profileLive: channel.profile, transient: issue.transient)
         }
     }

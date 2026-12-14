@@ -26,12 +26,23 @@ struct BackgroundTime {
     }
 }
 
+enum RoomRestriction: Equatable {
+    case paid, ticket, privateRoom, group, other
+
+    var displayName: String { self == .other ? "非公开" : "收费中" }
+}
+
 enum ChannelStatus: Equatable {
-    case pending, confirming, offline, live, liveUnavailable(String), failed(String)
+    case pending, confirming, offline, restricted(RoomRestriction), live, waitingForStream, liveUnavailable(String), failed(String)
+    case verificationRequired, advertOnly
+
+    var offersWebPreview: Bool {
+        self == .verificationRequired || self == .advertOnly || self == .waitingForStream
+    }
 
     var isLive: Bool {
         switch self {
-        case .live, .liveUnavailable: return true
+        case .live, .restricted, .waitingForStream, .advertOnly, .liveUnavailable: return true
         default: return false
         }
     }
@@ -52,7 +63,11 @@ enum ChannelStatus: Equatable {
         case .pending: return "待检测"
         case .confirming: return "待确认"
         case .offline: return "未开播"
+        case .restricted(let kind): return kind.displayName
         case .live: return "直播中"
+        case .waitingForStream: return "等待直播源"
+        case .verificationRequired: return "需年龄验证"
+        case .advertOnly: return "仅有广告"
         case .liveUnavailable: return "直播中 · 暂不可录"
         case .failed(let reason):
             if reason.contains("拒绝访问") { return "访问被拒" }
@@ -70,7 +85,28 @@ enum ChannelStatus: Equatable {
 }
 
 struct ProfileSnapshot {
-    enum State { case offline, restricted, unknown, live, liveOnly }
+    static func requiresAgeVerification(_ page: String) -> Bool {
+        let prompts = ["请验证您的年龄后观看", "请先验证年龄", "請驗證您的年齡後觀看", "verify your age to watch", "verify your age to continue"]
+        guard page.contains("<"), page.contains("年龄") || page.contains("年齡") || page.range(of: "verify", options: .caseInsensitive) != nil else { return false }
+        let visible = page.replacingOccurrences(of: #"(?is)<!--.*?-->|<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+|&nbsp;"#, with: " ", options: .regularExpression).lowercased()
+        return prompts.contains { visible.contains($0) }
+    }
+
+    static func previewURL(for url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.scheme?.lowercased() == "https", let host = parts.host?.lowercased(),
+              host == "stripchat.com" || host.hasSuffix(".stripchat.com"),
+              parts.port == nil || parts.port == 443, parts.user == nil, parts.password == nil,
+              !url.lastPathComponent.isEmpty, url.pathExtension.lowercased() != "m3u8" else { return nil }
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
+    }
+
+    enum State: Equatable { case offline, restricted(RoomRestriction), unknown, live, liveOnly }
+    private static let restrictedFlags = ["isPrivate", "privateShow", "isPrivateShow", "isPaid", "isPaidShow", "isTicketShow", "isGroupShow", "isTicketOnly"]
     let state: State
     let playlist: String?
     let streamName: String?
@@ -85,20 +121,30 @@ struct ProfileSnapshot {
     init?(page: String) {
         guard let fields = Self.targetFields(page) else { return nil }
         let labels = ["status", "modelStatus", "showStatus"].compactMap { key in
-            (fields[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "")
+            (fields[key] as? String)?.lowercased().filter { !$0.isWhitespace && $0 != "_" && $0 != "-" }
         }
         let live = fields["isLive"] as? Bool
-        let restricted = ["private", "group", "groupshow", "ticket", "virtualprivate", "p2p"]
+        func matches(_ names: [String], flags: [String]) -> Bool {
+            labels.contains(where: names.contains) || flags.contains { fields[$0] as? Bool == true }
+        }
         let offline = labels.contains { ["off", "offline", "ended"].contains($0) }
         let publicLive = labels.contains { ["live", "public", "online"].contains($0) }
-        if fields["isPrivate"] as? Bool == true || fields["privateShow"] as? Bool == true || labels.contains(where: restricted.contains) {
-            state = .restricted
+        if matches(["ticket", "ticketshow", "ticketonly"], flags: ["isTicketShow", "isTicketOnly"]) {
+            state = .restricted(.ticket)
+        } else if matches(["group", "groupshow"], flags: ["isGroupShow"]) {
+            state = .restricted(.group)
+        } else if matches(["private", "privateshow", "virtualprivate", "p2p"], flags: ["isPrivate", "privateShow", "isPrivateShow"]) {
+            state = .restricted(.privateRoom)
+        } else if matches(["paid", "paidshow"], flags: ["isPaid", "isPaidShow"]) {
+            state = .restricted(.paid)
+        } else if labels.contains("restricted") || labels.contains("nonpublic") {
+            state = .restricted(.other)
         } else if (offline && (publicLive || live == true)) || (publicLive && live == false) {
             state = .unknown
         } else if offline || live == false {
             state = .offline
         } else if publicLive && labels.allSatisfy({ ["live", "public", "online"].contains($0) }) {
-            state = .live
+            state = labels.contains("public") ? .live : .liveOnly
         } else if labels.isEmpty && live == true {
             state = .liveOnly
         } else {
@@ -131,10 +177,10 @@ struct ProfileSnapshot {
                 if depth != 0 { continue }
                 guard let camera = try? JSONSerialization.jsonObject(with: Data(bytes[start...index])) as? Object,
                       var model = camera["model"] as? Object else { return nil }
-                for key in ["isPrivate", "privateShow"] where camera[key] as? Bool == true {
+                for key in restrictedFlags where camera[key] as? Bool == true {
                     model[key] = true
                 }
-                for key in ["modelStatus", "showStatus", "isLive"] {
+                for key in ["status", "modelStatus", "showStatus", "isLive"] {
                     guard let value = camera[key], !(value is NSNull) else { continue }
                     if let original = model[key] as? NSObject, !(original is NSNull), !original.isEqual(value) {
                         return nil
@@ -152,24 +198,43 @@ struct ProfileSnapshot {
 }
 
 struct HLSVariant {
+    static func isAdvertOnly(_ lines: [String]) -> Bool {
+        lines.contains("#EXT-X-ENDLIST") && lines.contains("#EXT-X-PLAYLIST-TYPE:VOD") &&
+        lines.contains { $0 == "#EXT-X-MOUFLON-ADVERT" || $0.hasPrefix("#EXT-X-MOUFLON-ADVERT:") } &&
+        lines.filter { $0.hasPrefix("#EXTINF:") }.count == 1
+    }
+
+    let width: Int
     let height: Int
     let bandwidth: Int
     let url: URL
+    private var pixels: Int { width * height }
+    private var shortEdge: Int { min(width, height) }
 
     init(info: String, url: URL) {
         let fields = info.dropFirst("#EXT-X-STREAM-INF:".count).split(separator: ",")
-        let resolution = fields.first { $0.hasPrefix("RESOLUTION=") }
-        height = Int(resolution?.split(separator: "x").last ?? "0") ?? 0
-        bandwidth = Int(fields.first { $0.hasPrefix("BANDWIDTH=") }?.dropFirst("BANDWIDTH=".count) ?? "0") ?? 0
+            .map { $0.trimmingCharacters(in: .whitespaces).uppercased() }
+        func value(_ name: String) -> String {
+            guard let field = fields.first(where: { $0.hasPrefix(name + "=") }) else { return "" }
+            return field.dropFirst(name.count + 1).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+        }
+        let dimensions = value("RESOLUTION").split(separator: "X", omittingEmptySubsequences: false)
+        if dimensions.count == 2, let horizontal = Int32(dimensions[0]), let vertical = Int32(dimensions[1]),
+           horizontal > 0, vertical > 0 {
+            width = Int(horizontal); height = Int(vertical)
+        } else {
+            width = 0; height = 0
+        }
+        bandwidth = Int(value("AVERAGE-BANDWIDTH")) ?? Int(value("BANDWIDTH")) ?? 0
         self.url = url
     }
 
     static func select(_ variants: [Self], quality: Int = 0) -> Self? {
-        let known = variants.filter { $0.height > 0 }
+        let known = variants.filter { $0.pixels > 0 }
         let candidates = known.isEmpty ? variants : known
-        let ceiling = quality > 0 ? max(quality, candidates.map(\.height).min() ?? 0) : Int.max
-        return candidates.filter { $0.height <= ceiling }.max {
-            ($0.height, $0.bandwidth) < ($1.height, $1.bandwidth)
+        let ceiling = quality > 0 ? max(quality, candidates.map(\.shortEdge).min() ?? 0) : Int.max
+        return candidates.filter { $0.shortEdge <= ceiling }.max {
+            ($0.pixels, $0.height, $0.width, $0.bandwidth) < ($1.pixels, $1.height, $1.width, $1.bandwidth)
         }
     }
 }
@@ -293,10 +358,17 @@ struct InspectionPass {
 struct RecordingQueue {
     private(set) var waiting: [UUID] = []
     private var recovery: [UUID: (retryAt: ContinuousClock.Instant, deadline: ContinuousClock.Instant)] = [:]
+    private var roomPauses: [UUID: Duration] = [:]
 
     mutating func remove(_ id: UUID) {
         waiting.removeAll { $0 == id }
         recovery[id] = nil
+        roomPauses[id] = nil
+    }
+
+    mutating func pauseForRoom(_ id: UUID, remaining: Duration) {
+        remove(id)
+        if remaining > .zero { roomPauses[id] = remaining }
     }
 
     mutating func deferRecovery(_ id: UUID, deadline: ContinuousClock.Instant, now: ContinuousClock.Instant = .now) {
@@ -311,12 +383,14 @@ struct RecordingQueue {
 
     func admission(_ id: UUID, held: Bool, now: ContinuousClock.Instant = .now) -> Admission {
         guard held else { return .start }
+        if let remaining = roomPauses[id] { return .resume(now.advanced(by: remaining)) }
         guard let entry = recovery[id], entry.retryAt <= now, now < entry.deadline else { return .skip }
         return .resume(entry.deadline)
     }
 
     mutating func order(_ ids: [UUID], pinned: Set<UUID>, held: Set<UUID> = [], now: ContinuousClock.Instant = .now) -> [UUID] {
         let eligible = Set(ids)
+        roomPauses = roomPauses.filter { eligible.contains($0.key) }
         waiting.removeAll { !eligible.contains($0) }
         recovery = recovery.filter { eligible.contains($0.key) && now < $0.value.deadline }
         var seen = Set(waiting)

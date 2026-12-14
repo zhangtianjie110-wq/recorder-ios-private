@@ -80,6 +80,35 @@ def verify(path, interrupted, segmented=False):
     return frames, round(skew, 3)
 
 
+def check_geometry(folder, lib):
+    for kind, width, height, ratio in [('mpegts', 1920, 1080, '16:9'), ('flv', 1080, 1920, '9:16'),
+                                       ('mpegts', 720, 960, '3:4'), ('flv', 1440, 1080, '4:3')]:
+        size = f'{width}x{height}'
+        sample = command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size={size}:rate=8',
+                         '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '2', '-c:v', 'libx264',
+                         '-preset', 'ultrafast', '-threads', '1', '-g', '8', '-c:a', 'aac', '-f', kind, '-')
+        path = folder / f'geometry-{size}.mp4'
+        with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(1) as worker:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            server.settimeout(12)
+            job = worker.submit(record, lib, f'tcp://127.0.0.1:{server.getsockname()[1]}', path, kind)
+            peer, _ = server.accept()
+            with peer:
+                peer.settimeout(12)
+                peer.sendall(sample)
+            job.result()
+        video = json.loads(command('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                   'stream=width,height,display_aspect_ratio', '-of', 'json', str(path)))['streams'][0]
+        if (video['width'], video['height'], video['display_aspect_ratio']) != (width, height, ratio):
+            raise AssertionError((size, video))
+        hash_args = ['-map', '0:v:0', '-fps_mode', 'passthrough', '-f', 'hash', '-hash', 'sha256', '-']
+        original = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', '-', *hash_args], input=sample, timeout=45)
+        if command('ffmpeg', '-v', 'error', '-i', str(path), *hash_args) != original:
+            raise AssertionError(f'{size}: decoded frames changed')
+        print('Source dimensions and decoded frames match:', kind, size, ratio, flush=True)
+
+
 def check_failures(folder, lib):
     for data, output, expected in [(b'invalid', folder / 'invalid.mp4', -1),
                                    (fixture('flv'), folder / 'missing' / 'output.mp4', -2)]:
@@ -446,6 +475,7 @@ if __name__ == '__main__':
         if not options.cli:
             engine = load_library(options.library) if options.library else native_library(root)
         print('FFmpeg CLI baseline' if options.cli else 'Media.c native')
+        check_geometry(root, engine)
         if engine is not None:
             check_failures(root, engine)
             check_preview_timeout(root, engine)

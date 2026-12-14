@@ -1,6 +1,26 @@
 import SwiftUI
 import UIKit
 import LocalAuthentication
+import SafariServices
+
+struct OfficialPreview: UIViewControllerRepresentable {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    @MainActor final class Coordinator: NSObject, SFSafariViewControllerDelegate {
+        let dismiss: DismissAction
+        init(dismiss: DismissAction) { self.dismiss = dismiss }
+        func safariViewControllerDidFinish(_ controller: SFSafariViewController) { dismiss() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(dismiss: dismiss) }
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let browser = SFSafariViewController(url: url)
+        browser.delegate = context.coordinator
+        return browser
+    }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
 
 extension Color {
     static let ocean = Color(red: 30/255, green: 64/255, blue: 175/255)
@@ -213,6 +233,7 @@ struct Home: View {
     @State private var editing: Channel?
     @State private var feedback: String?
     @State private var issue: (channel: Channel, message: String)?
+    @State private var webPreview: Channel?
     @State private var deleting: Channel?
     @State private var archived = false
     @AppStorage("auto") private var automatic = true
@@ -226,7 +247,7 @@ struct Home: View {
         let status = store.status(channel.id)
         switch index {
         case 1: return status.isLive || busy
-        case 2: return busy
+        case 2: return busy && store.jobs[channel.id]?.roomPause == nil
         case 3: return !busy && !channel.direct && status == .offline
         default: return true
         }
@@ -277,7 +298,15 @@ struct Home: View {
                                 if case .first = gesture { UIImpactFeedbackGenerator(style:.light).impactOccurred(); selected = channel; return }
                                 if archived { update(channel) { $0.saved = false };archived = false }
                                 else if channel.missingAddress { editing = channel }
+                                else if case .restricted(let kind) = store.jobs[channel.id]?.roomPause?.status ?? store.status(channel.id) {
+                                    let waiting = store.canAutoRecord(channel.id)
+                                    feedback = kind.displayName + (waiting ? "，恢复免费公开且有可用直播源后自动录制" : "，当前不录制")
+                                }
                                 else if channel.direct || store.jobs[channel.id] != nil || store.status(channel.id) == .live { preview(channel) }
+                                else if store.status(channel.id).offersWebPreview {
+                                    if store.permitted, ProfileSnapshot.previewURL(for: channel.url) != nil { webPreview = channel }
+                                    else { feedback = store.permitted ? "正在等待直播源" : "等待可用网络" }
+                                }
                                 else if let reason = store.status(channel.id).issue { issue = (channel, reason) }
                                 else if store.status(channel.id) == .offline { feedback = automatic ? "开播后会自动录制" : "主播暂未开播" }
                                 else { feedback = store.permitted ? "正在确认直播状态" : "等待可用网络" }
@@ -304,7 +333,19 @@ struct Home: View {
                     .task(id: feedback) { do { try await Task.sleep(for: .seconds(1.6)); self.feedback = nil } catch {} }
             }
         }
+        .fullScreenCover(item: $webPreview) { channel in
+            if let url = ProfileSnapshot.previewURL(for: channel.url) {
+                OfficialPreview(url: url).ignoresSafeArea().privacyShield()
+            }
+        }
+        .onChange(of: webPreview) { previous, current in
+            if let previous, current == nil, phase == .active { store.retry(previous.id) }
+        }
+        .onChange(of: store.permitted) { if !store.permitted { webPreview = nil } }
         .alert("检测提示", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } }), presenting: issue) { detail in
+            if ProfileSnapshot.previewURL(for: detail.channel.url) != nil {
+                Button("官方网页预览") { webPreview = detail.channel }.disabled(!store.permitted)
+            }
             Button("重新检测") { store.retry(detail.channel.id) }.disabled(!store.permitted)
             Button("编辑") { editing = detail.channel }
             Button("取消", role: .cancel) {}
@@ -315,7 +356,7 @@ struct Home: View {
             }
             Button("取消",role:.cancel) {}
         }
-        .onChange(of:phase) { if phase == .background { adding = false;editing = nil;selected = nil;deleting = nil } }
+        .onChange(of:phase) { if phase == .background { webPreview = nil;adding = false;editing = nil;selected = nil;deleting = nil } }
     }
     @ViewBuilder private func emptyHome(noMatches: Bool) -> some View {
         if !noMatches {

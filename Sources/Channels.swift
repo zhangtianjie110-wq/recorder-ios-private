@@ -35,7 +35,7 @@ struct Poster: View {
     @State private var image: CGImage?
     var body: some View {
         let job = store.jobs[channel.id]
-        let status = store.status(channel.id)
+        let status = job?.roomPause?.status ?? store.status(channel.id)
         let live = status == .live
         let clip = job?.currentClip ?? store.library.clips.first { $0.source == channel.id }
         LinearGradient(colors: [Color.gray.opacity(0.16), Color.blue.opacity(0.12), Color.mint.opacity(0.16)], startPoint: .topLeading, endPoint: .bottomTrailing).overlay {
@@ -47,7 +47,12 @@ struct Poster: View {
                 }
             }
         }.overlay(alignment:.topLeading) {
-            if let job {
+            if case .restricted(let kind) = status, !channel.saved {
+                Label(kind.displayName, systemImage: "lock.fill")
+                    .font(.caption2.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(.black).padding(.horizontal, 8).padding(.vertical, 5)
+                    .background(Color.orange, in: Capsule()).padding(6)
+            } else if let job {
                 HStack(spacing: 4) {
                     Circle().fill(.red).frame(width: 6, height: 6)
                     Text(job.seconds > 0 ? job.seconds.clock : job.status).monospacedDigit().lineLimit(1).minimumScaleFactor(0.75)
@@ -100,7 +105,7 @@ struct ChannelForm: View {
                 TextField(existing == nil ? "名称（选填）" : "名称",text:$name).focused($focus,equals:0).submitLabel(.next).onSubmit { focus = 1 }
                     .padding(12).background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
                 Text("直播链接").font(.caption.bold()).foregroundStyle(.secondary)
-                TextField("直播链接或 RTMP(S) 地址",text:$address).focused($focus,equals:1).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).onSubmit(save)
+                TextField("主播名、主页或直播地址",text:$address).focused($focus,equals:1).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).onSubmit(save)
                     .privacySensitive().padding(12).background(.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
             }
             if !error.isEmpty {Text(error).font(.footnote).foregroundStyle(.red)}

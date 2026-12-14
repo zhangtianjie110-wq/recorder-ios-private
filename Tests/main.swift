@@ -47,9 +47,32 @@ backoff.clear(failingID)
 precondition(backoff.ready(failingID, now: clockStart))
 let unavailable = ChannelStatus.liveUnavailable("暂无播放地址")
 precondition(unavailable.isLive && unavailable != .live && unavailable.issue != nil)
+let adList = ["#EXTM3U", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MOUFLON-ADVERT:1", "#EXTINF:5,", "ad.mp4", "#EXT-X-ENDLIST"]
+precondition(HLSVariant.isAdvertOnly(adList))
+precondition(!HLSVariant.isAdvertOnly(Array(adList.dropLast())))
+precondition(!HLSVariant.isAdvertOnly(adList.filter { !$0.contains("ADVERT") }))
+precondition(!HLSVariant.isAdvertOnly(Array(adList.dropLast()) + ["#EXTINF:5,", "other.mp4", "#EXT-X-ENDLIST"]))
+precondition(ChannelStatus.waitingForStream.isLive && ChannelStatus.waitingForStream != .live)
+precondition(ChannelStatus.waitingForStream.issue == nil && ChannelStatus.waitingForStream.afterOfflineReport == .confirming)
+precondition(ChannelStatus.advertOnly.badge == "仅有广告" && ChannelStatus.advertOnly.isLive)
+precondition(ChannelStatus.verificationRequired.badge == "需年龄验证" && !ChannelStatus.verificationRequired.isLive)
+for state in [ChannelStatus.advertOnly, .verificationRequired, .waitingForStream] {
+    precondition(state.offersWebPreview && state != .live)
+}
+precondition(!ChannelStatus.restricted(.paid).offersWebPreview && !ChannelStatus.offline.offersWebPreview)
+precondition(ProfileSnapshot.requiresAgeVerification("<div>请验证您的年龄后观看</div>"))
+precondition(ProfileSnapshot.requiresAgeVerification("<p>Verify <strong>your age</strong> to watch</p>"))
+precondition(!ProfileSnapshot.requiresAgeVerification("<footer>您确认您已年满18岁，达到法定成年年龄。</footer>"))
+precondition(!ProfileSnapshot.requiresAgeVerification("<script>var prompt = '请验证您的年龄后观看';</script><p>直播中</p>"))
+precondition(!ProfileSnapshot.requiresAgeVerification("<!-- Verify your age to watch --><template>请先验证年龄</template>"))
 precondition(!failedCheck.isLive && !ChannelStatus.confirming.isLive)
 let nestedPage = #"<script>window.data={"viewCamBase":{"model":{"avatar":{"caption":"quote \" and }"},"status":"public","isLive":true},"hlsPlaylist":"https:\/\/example.test\/live.m3u8"},"more":{"status":"offline"}};</script>"#
 let profileURL = URL(string: "https://example.test/Example")!
+let officialURL = URL(string: "https://zh.stripchat.com/Example")!
+precondition(ProfileSnapshot.previewURL(for: URL(string: "https://zh.stripchat.com/Example?ref=test#live")!) == officialURL)
+for invalidURL in ["https://example.test/Example", "https://stripchat.com.example.test/Example", "http://stripchat.com/Example", "https://stripchat.com/test.m3u8", "https://stripchat.com:8443/Example"] {
+    precondition(ProfileSnapshot.previewURL(for: URL(string: invalidURL)!) == nil)
+}
 let profileRequest = ProfileSnapshot.request(for: profileURL)
 precondition(profileRequest.url == profileURL && profileRequest.httpMethod == "GET")
 precondition(profileRequest.value(forHTTPHeaderField: "User-Agent")?.hasPrefix("ShiZhen/") == true)
@@ -61,15 +84,28 @@ precondition(ProfileSnapshot(page: #"{"modelStatus":"public","isLive":true}"#)?.
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"isLive":true}}}"#)?.state == .liveOnly)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"off","isLive":false}},"online":true}"#)?.state == .offline)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public","isLive":false}}}"#)?.state == .unknown)
-precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"groupShow","isLive":true}}}"#)?.state == .restricted)
-precondition(ProfileSnapshot(page: #"{"showStatus":"private","isLive":true}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"groupShow","isLive":true}}}"#)?.state == .restricted(.group))
+precondition(ProfileSnapshot(page: #"{"showStatus":"private","isLive":true}"#)?.state == .restricted(.privateRoom))
+let restrictedRooms: [(String, RoomRestriction, String)] = [
+    ("paid", .paid, "收费中"), ("ticket_show", .ticket, "收费中"), ("group-show", .group, "收费中"),
+    ("virtualPrivate", .privateRoom, "收费中"), ("p2p", .privateRoom, "收费中"), ("restricted", .other, "非公开")
+]
+for (label, kind, badge) in restrictedRooms {
+    let page = #"{"viewCamBase":{"model":{"status":"public","isLive":true},"showStatus":"\#(label)"}}"#
+    precondition(ProfileSnapshot(page: page)?.state == .restricted(kind))
+    let status = ChannelStatus.restricted(kind)
+    precondition(status.isLive && status.badge == badge && status.issue == nil)
+}
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"isPaid":true,"isTicketShow":true}}"#)?.state == .restricted(.ticket))
+precondition(ProfileSnapshot(page: #"{"status":"online","isLive":true}"#)?.state == .liveOnly)
+precondition(ProfileSnapshot(page: #"{"status":"public","showStatus":"unrecognized","isLive":true}"#)?.state == .unknown)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"}},"recommendations":[{"hlsUrl":"https://example.test/not-target.m3u8"}]}"#)?.playlist == nil)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{},"model":{"status":"public"}}"#) == nil)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"}"#) == nil)
 let cameraFields = ProfileSnapshot(page: #"{"viewCamBase":{"model":{"hlsUrl":""},"showStatus":" PUBLIC ","isLive":true,"hlsUrl":"https://example.test/live.m3u8"}}"#)
 precondition(cameraFields?.state == .live && cameraFields?.playlist == "https://example.test/live.m3u8")
-precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"isPrivate":true}}"#)?.state == .restricted)
-precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"showStatus":"private"}}"#)?.state == .restricted)
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"isPrivate":true}}"#)?.state == .restricted(.privateRoom))
+precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"public"},"showStatus":"private"}}"#)?.state == .restricted(.privateRoom))
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"isLive":false},"isLive":true}}"#) == nil)
 precondition(ProfileSnapshot(page: #"{"viewCamBase":{"model":{"status":"off"},"isLive":true}}"#)?.state == .unknown)
 
@@ -86,6 +122,21 @@ precondition(HLSVariant.select([fullHD, higherRate], quality: 720)?.bandwidth ==
 let unlabelled = [1000000, 3000000].map { HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=\($0)", url: profileURL) }
 precondition(HLSVariant.select(unlabelled)?.bandwidth == 3000000)
 precondition(HLSVariant.select([]) == nil)
+let portraitHD = HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=720x1280", url: profileURL)
+let portraitFullHD = HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=4000000, RESOLUTION=1080X1920", url: profileURL)
+let portraitSmall = HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=540x960", url: profileURL)
+let portraitVariants = [portraitFullHD, portraitHD, portraitSmall]
+precondition(HLSVariant.select(portraitVariants)?.width == 1080)
+precondition(HLSVariant.select(portraitVariants, quality: 1080)?.height == 1920)
+precondition(HLSVariant.select(portraitVariants, quality: 720)?.height == 1280)
+precondition(HLSVariant.select([portraitHD, fullHD])?.width == 1920)
+precondition(HLSVariant.select([portraitFullHD, fullHD])?.height == 1920)
+let narrow = HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=9000000,RESOLUTION=1440x1080", url: profileURL)
+precondition(HLSVariant.select([narrow, fullHD])?.width == 1920)
+let peakOnly = HLSVariant(info: "#EXT-X-STREAM-INF:BANDWIDTH=9000000,AVERAGE-BANDWIDTH=3000000,RESOLUTION=1920x1080", url: profileURL)
+precondition(HLSVariant.select([peakOnly, fullHD])?.bandwidth == 4500000)
+let malformedSize = HLSVariant(info: "#EXT-X-STREAM-INF:RESOLUTION=999999999999x999999999999,BANDWIDTH=9999999", url: profileURL)
+precondition(HLSVariant.select([malformedSize, portraitSmall])?.width == 540)
 var buffer = DirectPreviewBuffer()
 for count in 1...3 {
     buffer.enqueue(seconds: 1.96, count: count, ended: false)
@@ -209,6 +260,16 @@ precondition(queue.order([newcomer], pinned: []) == [newcomer] && queue.waiting.
 
 let retryTime = clockStart.advanced(by: .seconds(60))
 let cutoff = clockStart.advanced(by: .seconds(180))
+var roomQueue = RecordingQueue()
+roomQueue.pauseForRoom(interrupted, remaining: .seconds(120))
+_ = roomQueue.order([manual, interrupted], pinned: [], held: [manual, interrupted], now: retryTime)
+roomQueue.dequeue(interrupted)
+precondition(roomQueue.admission(interrupted, held: true, now: retryTime) == .resume(cutoff))
+precondition(roomQueue.admission(manual, held: true, now: retryTime) == .skip)
+roomQueue.remove(interrupted)
+precondition(roomQueue.admission(interrupted, held: true, now: retryTime) == .skip)
+roomQueue.pauseForRoom(interrupted, remaining: .zero)
+precondition(roomQueue.admission(interrupted, held: true, now: retryTime) == .skip)
 precondition(queue.admission(manual, held: true, now: retryTime) == .skip)
 precondition(queue.admission(manual, held: false, now: retryTime) == .start)
 queue.deferRecovery(interrupted, deadline: cutoff, now: clockStart)

@@ -42,6 +42,7 @@ struct LiveView: View {
     @State private var retry = 0
     @State private var recordingStart: Date?
     @State private var confirmContinuation = false
+    @State private var webPreview = false
     @State private var right = true
     @State private var vertical: CGFloat = 0
     @GestureState private var drag: CGSize = .zero
@@ -106,6 +107,12 @@ struct LiveView: View {
             if let start { recordingStart = start }
         }
         .task(id: previewKey) { await connect() }
+        .fullScreenCover(isPresented: $webPreview, onDismiss: { retry += 1 }) {
+            if let url = ProfileSnapshot.previewURL(for: channel.url) {
+                OfficialPreview(url: url).ignoresSafeArea().privacyShield()
+            }
+        }
+        .onChange(of: store.permitted) { if !store.permitted { webPreview = false } }
     }
     var controls: some View {
         VStack {
@@ -136,6 +143,9 @@ struct LiveView: View {
                 } else if !message.contains("正在") {
                     if message == "无法连接直播" { Text("主播可能刚下播，或者网络不稳定。").font(.subheadline) }
                     Button("重试", systemImage: "arrow.clockwise") { retry += 1 }.buttonStyle(.bordered)
+                    if store.permitted, ProfileSnapshot.previewURL(for: channel.url) != nil {
+                        Button("官方网页预览", systemImage: "safari") { webPreview = true }.buttonStyle(.bordered)
+                    }
                 }
             }
             Spacer()

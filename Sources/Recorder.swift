@@ -121,6 +121,7 @@ final class Bridge: @unchecked Sendable {
     var seconds = 0.0
     var status = "正在连接"
     var reason: String?
+    var roomPause: (status: ChannelStatus, time: ContinuousClock.Instant)?
     var media: Bridge?
     var continuationID: String?
     var continuedTask: BGContinuedProcessingTask?
@@ -154,6 +155,18 @@ final class Bridge: @unchecked Sendable {
     var finalizing = false
     var onStop: (() -> Void)?
     init(_ channel: Channel, duration: Double) { self.channel = channel; self.duration = duration }
+    func pauseForRoom(_ state: ChannelStatus) {
+        guard reason == nil, state != .live else { return }
+        roomPause = (state, .now)
+        switch state {
+        case .restricted(let kind): stop("\(kind.displayName)，已停止录制")
+        case .confirming: stop("直播已离线，等待确认")
+        case .waitingForStream: stop("等待可用的直播源")
+        case .verificationRequired: stop("网站要求年龄验证，已暂停录制")
+        case .advertOnly: stop("仅收到广告，等待恢复直播")
+        default: stop("暂时无法确认公开状态")
+        }
+    }
     func stop(_ message: String = "手动停止") {
         guard reason == nil else { return }
         reason = message; status = "正在保存"
@@ -196,6 +209,9 @@ final class Bridge: @unchecked Sendable {
     private var statuses: [UUID: ChannelStatus] = [:]
     private(set) var refreshID = UUID()
     func status(_ id: UUID) -> ChannelStatus { statuses[id] ?? .pending }
+    func canAutoRecord(_ id: UUID) -> Bool {
+        defaults.bool(forKey: "auto") && recordingQueue.admission(id, held: held.contains(id)) != .skip
+    }
     func resetStatus(_ id: UUID) {
         backoff.clear(id)
         inspection.invalidate(id)
@@ -204,7 +220,7 @@ final class Bridge: @unchecked Sendable {
         recordingQueue.remove(id)
     }
     func retry(_ id: UUID) {
-        guard permitted, !locked, jobs[id] == nil, status(id).issue != nil else { return }
+        guard permitted, !locked, jobs[id] == nil, status(id).issue != nil || status(id).offersWebPreview else { return }
         backoff.clear(id)
         inspection.invalidate(id)
         statuses[id] = .pending
@@ -417,7 +433,7 @@ final class Bridge: @unchecked Sendable {
         guard !queue.isEmpty else { return }
         let reader = streamReader()
         let quality = defaults.integer(forKey: "quality")
-        typealias Inspection = Result<URL?, StreamIssue>
+        typealias Inspection = Result<(url: URL?, started: ContinuousClock.Instant), StreamIssue>
         await withTaskGroup(of: (Int, Inspection).self) { group in
             var results: [Int: Inspection] = [:]
             var next = 0
@@ -429,7 +445,8 @@ final class Bridge: @unchecked Sendable {
                     next += 1
                     guard inspection.accepts(candidate.id, pass: pass) else { continue }
                     group.addTask {
-                        do { return (position, .success(try await reader.inspect(candidate, quality: quality))) }
+                        let started = ContinuousClock.now
+                        do { return (position, .success((try await reader.inspect(candidate, quality: quality), started))) }
                         catch { return (position, .failure(StreamIssue.inspection(error))) }
                     }
                 }
@@ -443,10 +460,22 @@ final class Bridge: @unchecked Sendable {
                       let current = library.channels.first(where: { $0.id == id && !$0.saved && $0.url == channel.url }) else { continue }
                 switch result {
                 case .failure(let issue):
+                    if case .restricted(let kind) = issue.roomStatus {
+                        backoff.clear(id)
+                        recordingQueue.dequeue(id)
+                        statuses[id] = .restricted(kind)
+                        continue
+                    }
+                    if let state = issue.roomStatus, state.offersWebPreview {
+                        backoff.clear(id)
+                        recordingQueue.dequeue(id)
+                        statuses[id] = state
+                        continue
+                    }
                     backoff.failed(id, transient: issue.transient)
-                    if !issue.transient { recordingQueue.remove(id) }
+                    if !issue.transient { recordingQueue.dequeue(id) }
                     statuses[id] = issue.profileLive ? .liveUnavailable(issue.message) : .failed(issue.message)
-                case .success(.some(let url)):
+                case .success((.some(let url), let started)):
                     backoff.clear(id)
                     statuses[id] = .live
                     if announcedLive.insert(id).inserted, defaults.bool(forKey: "liveNotify"), current.notifyOnLive != false {
@@ -460,8 +489,10 @@ final class Bridge: @unchecked Sendable {
                     case .start: deadline = nil
                     }
                     recordingQueue.enqueue(id)
-                    if jobs.count < recordingLimit { start(current, resolved: url, until: deadline) }
-                case .success(nil):
+                    if jobs.count < recordingLimit {
+                        start(current, resolved: url, until: deadline, inspectedAt: started)
+                    }
+                case .success((nil, _)):
                     backoff.clear(id)
                     recordingQueue.dequeue(id)
                     let nextStatus = status(id).afterOfflineReport
@@ -474,7 +505,7 @@ final class Bridge: @unchecked Sendable {
             }
         }
     }
-    func start(_ channel: Channel, resolved: URL? = nil, until: ContinuousClock.Instant? = nil) {
+    func start(_ channel: Channel, resolved: URL? = nil, until: ContinuousClock.Instant? = nil, inspectedAt: ContinuousClock.Instant? = nil) {
         guard !inBackground else { return }
         guard library.channels.contains(where: { $0.id == channel.id && $0.url == channel.url }) else {
             warning = "来源已变更，请重新选择"; return
@@ -508,7 +539,24 @@ final class Bridge: @unchecked Sendable {
             return
         }
         syncClock()
-        job.worker = Task { await record(job, resolved, deadline: deadline) }
+        job.worker = Task {
+            if channel.profile, let inspectedAt, inspectedAt.duration(to: .now) >= .seconds(15) {
+                let state = await streamReader().roomStatus(channel.url)
+                if state != .live { job.pauseForRoom(state) }
+            }
+            await record(job, resolved, deadline: deadline)
+        }
+    }
+    private func monitorRoom(_ job: Job) async {
+        let channel = job.channel
+        while !Task.isCancelled && job.reason == nil {
+            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            guard job.reason == nil, permitted, !job.networkInterrupted, let media = job.media else { continue }
+            let state = await streamReader().roomStatus(channel.url)
+            guard !Task.isCancelled, jobs[channel.id] === job, job.reason == nil else { return }
+            guard job.media === media, !job.networkInterrupted, permitted else { continue }
+            if state != .live { job.pauseForRoom(state); return }
+        }
     }
     private func record(_ job: Job, _ resolved: URL?, deadline: ContinuousClock.Instant) async {
         let channel = job.channel
@@ -519,6 +567,7 @@ final class Bridge: @unchecked Sendable {
         var reason = "达到设定时间"
         var announced = false
         var consecutiveRetries = 0
+        var roomMonitor: Task<Void, Never>?
         let splitGB = defaults.double(forKey: "split")
         let splitBytes = Int64((splitGB.isFinite ? min(5, max(1.8, splitGB)) : 2) * 1e9)
         while job.reason == nil && ContinuousClock.now < deadline {
@@ -563,6 +612,9 @@ final class Bridge: @unchecked Sendable {
                 library.pending.append(clip); save()
                 guard !locked else { break }
                 job.media = bridge; job.currentClip = clip
+                if channel.profile && roomMonitor == nil {
+                    roomMonitor = Task { await monitorRoom(job) }
+                }
                 let base = job.bytes, elapsed = job.seconds
                 let watcher = Task {
                     var previous: Int64 = 0
@@ -607,9 +659,12 @@ final class Bridge: @unchecked Sendable {
                     if library.pending.contains(where: { $0.id == clip.id }) { invalidSegment = true }
                 }
                 job.finalizing = false
-                if result == -2 { reason = "写入失败，已停止录制"; break }
-                if result == -3 { reason = "来源拒绝访问，请检查授权和链接有效期"; break }
+                if result == -2 { job.roomPause = nil; reason = "写入失败，已停止录制"; break }
                 guard job.reason == nil else { break }
+                if result == -3 {
+                    if channel.profile { job.pauseForRoom(await streamReader().roomStatus(channel.url)) }
+                    reason = "来源拒绝访问，请检查授权和链接有效期"; break
+                }
                 if job.networkInterrupted { throw StreamIssue("网络中断", transient: true) }
                 if result == 1 && permitted { continuation = bridge; job.status = "切换分段"; continue }
                 if ContinuousClock.now >= deadline.advanced(by: .milliseconds(-100)) { reason = "达到设定时间"; break }
@@ -622,6 +677,9 @@ final class Bridge: @unchecked Sendable {
                 if error is CocoaError { reason = "文件访问失败，请检查存储空间"; break }
                 if !job.networkInterrupted { job.interruptions += 1 }
                 let issue = StreamIssue.inspection(error)
+                if channel.profile, let state = issue.roomStatus {
+                    job.pauseForRoom(state); break
+                }
                 reason = issue.message
                 let retry = RecordingPolicy.retry(transient: issue.transient, attempts: consecutiveRetries,
                                                   automatic: resolved != nil && defaults.bool(forKey: "auto"))
@@ -643,10 +701,15 @@ final class Bridge: @unchecked Sendable {
                 if ContinuousClock.now < deadline { reason = "达到设定时间" }
             }
         }
+        roomMonitor?.cancel()
         job.media = nil
         reason = job.reason ?? reason
+        if let pause = job.roomPause, resolved != nil, !locked, defaults.bool(forKey: "auto") {
+            recordingQueue.pauseForRoom(channel.id, remaining: pause.time.duration(to: deadline))
+            backoff.clear(channel.id)
+        }
         if invalidSegment { reason += "，部分片段未通过校验，已保留待恢复" }
-        let success = job.lastClip != nil && ["达到设定时间", "直播结束", "手动停止", "进入后台，停止录制"].contains(reason)
+        let success = job.lastClip != nil && !invalidSegment && (job.roomPause != nil || ["达到设定时间", "直播结束", "手动停止", "进入后台，停止录制"].contains(reason))
         let end = UIDevice.current.batteryLevel
         let power = battery < 0 || end < 0 ? "未知" : "\(Int(((battery - end) * 100).rounded()))%"
         log("[\(job.diagnosticID)] \(reason) · 历时 \(Date().timeIntervalSince(job.start).clock) · 媒体 \(job.seconds.clock) · 保存 \(job.savedSegments) 段 \(job.bytes) 字节 · 媒体载荷 \(job.payloadBytes) 字节（非计费流量） · 连接异常 \(job.interruptions) · 网络变化 \(job.pathChanges) · 重试 \(job.attempts) · 电量变化 \(power)")
@@ -656,9 +719,10 @@ final class Bridge: @unchecked Sendable {
         if !recordingQueue.waiting.isEmpty && defaults.bool(forKey: "auto") && jobs.count < recordingLimit {
             refreshID = UUID()
         }
-        notice(success ? "录制完成" : job.lastClip != nil ? "录制中断，已有录像已保存" : "录制失败", "\(channel.name) · \(reason) · \(job.seconds.clock) · \(sizeText(job.bytes))", channel.id, job.lastClip)
+        let title = job.roomPause != nil && !invalidSegment ? "录制暂停" : success ? "录制完成" : job.lastClip != nil ? "录制中断，已有录像已保存" : "录制失败"
+        notice(title, "\(channel.name) · \(reason) · \(job.seconds.clock) · \(sizeText(job.bytes))", channel.id, job.lastClip)
         finishContinuation(job, success: success)
-        statuses[channel.id] = .pending
+        statuses[channel.id] = job.roomPause?.status ?? .pending
         updateIdleTimer()
         if jobs.isEmpty { UIDevice.current.isBatteryMonitoringEnabled = false }
         if !needsSaveTime { endSaveTask() }
