@@ -1,0 +1,33 @@
+name: Recorder unsigned test IPA
+"on": workflow_dispatch
+permissions: {}
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check recording state decisions
+        run: |
+          swiftc Sources/RecordingPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/check-policy"
+          "$RUNNER_TEMP/check-policy"
+      - run: brew install xcodegen
+      - run: bash build.sh ipa
+      - name: Verify archive and attach to unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          unzip -tq build/Recorder.ipa
+          unzip -p build/Recorder.ipa Payload/Recorder.app/Info.plist | plutil -lint -
+          unzip -Z1 build/Recorder.ipa | grep -Fx 'Payload/Recorder.app/Recorder'
+          shasum -a 256 build/Recorder.ipa > build/Recorder.ipa.sha256
+          gh release create "test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --draft --target "$GITHUB_SHA" --title "随录 · 未签名测试包 #$GITHUB_RUN_NUMBER" \
+            --notes "Unsigned iPhone test build. iOS 26+. Commit: $GITHUB_SHA" \
+            build/Recorder.ipa build/Recorder.ipa.sha256
