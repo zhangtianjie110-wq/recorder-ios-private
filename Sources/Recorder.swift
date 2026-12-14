@@ -13,6 +13,8 @@ struct Channel: Identifiable, Codable {
     var needsVault: Bool { !profile || url.query != nil || url.fragment != nil }
     var saved = false
     var duocai: Bool?
+    var pinned: Bool?
+    var notifyOnLive: Bool?
     var expired: Bool {
         guard direct, let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return false }
         for item in items where ["expire", "expires"].contains(item.name.lowercased()) {
@@ -43,6 +45,7 @@ struct Clip: Codable, Identifiable {
     var date = Date()
     var bytes: Int64 = 0
     var seconds = 0.0
+    var favorite: Bool?
     var url: URL { URL.documentsDirectory.appending(path: id.uuidString + ".mp4") }
 }
 
@@ -96,7 +99,6 @@ final class Bridge: @unchecked Sendable {
     var media: Bridge?
     var background: BGContinuedProcessingTask?
     var identifier: String?
-    var lastWrite: Date?
     var attempts = 0
     var lastClip: UUID?
     var currentClip: Clip?
@@ -135,17 +137,25 @@ final class Bridge: @unchecked Sendable {
     var online: Set<UUID> = []
     private var held: Set<UUID> = []
     var states: [UUID: String] = [:]
-    var trash: Clip?
+    private(set) var removals = PendingRemovals()
     private var exporting: Set<UUID> = []
     private var lastCleanup: Date?
     private var lastStorageCheck = ContinuousClock.now.advanced(by: .seconds(-5))
     func stageRemoval(_ clip: Clip) {
-        trash = clip
+        guard !locked, !removals.contains(clip.id) else { return }
+        guard !exporting.contains(clip.id) else { warning = "正在导出，暂不能删除"; return }
+        let ticket = removals.stage(clip.id)
         Task {
-            try? await Task.sleep(for: .seconds(5))
-            guard trash?.id == clip.id else { return }
-            trash = nil; remove(clip); storage()
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard removals.finish(clip.id, ticket: ticket) else { return }
+            remove(clip); storage()
         }
+    }
+    func undoRemovals() { removals.undoAll() }
+
+    func availableClip(_ id: UUID) -> Clip? {
+        guard !removals.contains(id) else { return nil }
+        return library.clips.first { $0.id == id }
     }
     var wifi = false
     private let network = NWPathMonitor()
@@ -160,7 +170,7 @@ final class Bridge: @unchecked Sendable {
     private var monitorWiFiOnly = true
     var used: Double { capacity > 0 ? 1 - Double(available) / Double(capacity) : 0 }
     init() {
-        defaults.register(defaults: ["minutes": 180, "split": 2.0, "concurrent": 2, "interval": 60, "auto": true, "retention": 30])
+        defaults.register(defaults: ["minutes": 180, "split": 2.0, "concurrent": 2, "interval": 30, "auto": true, "retention": 30, "liveNotify": true, "mini": true])
         if FileManager.default.fileExists(atPath: index.path) {
             do {
                 library = try JSONDecoder().decode(Library.self, from: Data(contentsOf: index))
@@ -177,7 +187,7 @@ final class Bridge: @unchecked Sendable {
                     if channel.missingAddress {
                         if let url = AddressVault.read(channel.id) {
                             library.channels[index].url = url; vaulted[channel.id] = url
-                        } else { states[channel.id] = "请左滑更新授权地址" }
+                        } else { states[channel.id] = "请长按主播，选择“改链接”更新授权地址" }
                     } else if channel.needsVault { migrate = true }
                 }
                 if migrate || library.activeChannels == nil || !interruptedIDs.isEmpty { save() }
@@ -276,7 +286,7 @@ final class Bridge: @unchecked Sendable {
     func notice(_ title: String, _ text: String, _ channel: UUID? = nil, _ clip: UUID? = nil) {
         let item = Notice(title: title, text: text, channel: channel, clip: clip)
         library.notices.insert(item, at: 0); library.notices = Array(library.notices.prefix(300)); save()
-        let content = UNMutableNotificationContent(); content.title = title; content.body = "打开录制助手查看详情"
+        let content = UNMutableNotificationContent(); content.title = title; content.body = "打开随录查看详情"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: item.id.uuidString, content: content, trigger: nil), withCompletionHandler: nil)
     }
     func check() async {
@@ -312,7 +322,10 @@ final class Bridge: @unchecked Sendable {
                 }
                 if let url {
                     offlineOnce.remove(id)
-                    if online.insert(id).inserted { notice("开播提醒", channel.name + " · 已开播", id) }
+                    if online.insert(id).inserted, defaults.bool(forKey: "liveNotify"),
+                       let current = library.channels.first(where: { $0.id == id }), current.notifyOnLive != false {
+                        notice("开播提醒", current.name + " · 已开播", id)
+                    }
                     states[id] = held.contains(id) ? "本场已停止 · 可手动录制" : "直播中 · 等待录制"
                     if jobs[id] == nil && !held.contains(id) && defaults.bool(forKey: "auto") && jobs.count < defaults.integer(forKey: "concurrent") {
                         start(channel, resolved: url)
@@ -330,7 +343,7 @@ final class Bridge: @unchecked Sendable {
         guard library.channels.contains(where: { $0.id == channel.id && $0.url == channel.url }) else {
             warning = "来源已变更，请重新选择"; return
         }
-        guard !channel.missingAddress else { warning = "请左滑更新授权地址"; return }
+        guard !channel.missingAddress else { warning = "请长按主播，选择“改链接”更新授权地址"; return }
         offlineOnce.remove(channel.id)
         guard !channel.expired else { warning = "\(channel.directLabel)授权地址已过期，请更新地址"; return }
         guard permitted else { warning = "请连接 Wi-Fi 或在通用中允许蜂窝网络"; return }
@@ -427,7 +440,7 @@ final class Bridge: @unchecked Sendable {
                             if let firstWrite {
                                 if now - firstWrite >= .seconds(30) { consecutiveRetries = 0 }
                             } else { firstWrite = now }
-                            job.lastWrite = Date(); previous = bytes; job.bytes = base + bytes
+                            previous = bytes; job.bytes = base + bytes
                             job.seconds = elapsed + capture_seconds(bridge.pointer); job.status = "录制中"
                             job.background?.progress.completedUnitCount = Int64(min(job.seconds, job.duration))
                             if !announced {
@@ -456,7 +469,7 @@ final class Bridge: @unchecked Sendable {
                 if result == -2 { reason = "写入失败，已停止录制"; invalidSegment = true; break }
                 guard job.reason == nil else { break }
                 if job.networkInterrupted { throw StreamIssue("网络中断") }
-                if result == 1 && permitted { continuation = bridge; job.lastWrite = nil; job.status = "切换分段"; continue }
+                if result == 1 && permitted { continuation = bridge; job.status = "切换分段"; continue }
                 source = nil
                 if ContinuousClock.now >= deadline.advanced(by: .milliseconds(-100)) { reason = "达到设定时间"; break }
                 throw StreamIssue("流连接中断")
@@ -471,7 +484,7 @@ final class Bridge: @unchecked Sendable {
                 guard consecutiveRetries < delays.count else { break }
                 let delay = delays[consecutiveRetries]
                 consecutiveRetries += 1
-                job.attempts += 1; job.status = "重连中 · \(consecutiveRetries)/\(delays.count)"; job.lastWrite = nil
+                job.attempts += 1; job.status = "重连中 · \(consecutiveRetries)/\(delays.count)"
                 reason = "重连时达到时限"
                 for _ in 0..<delay {
                     if job.reason != nil || !permitted || ContinuousClock.now >= deadline { break }
@@ -525,18 +538,32 @@ final class Bridge: @unchecked Sendable {
         }
     }
     func export(_ clip: Clip) async {
-        guard exporting.insert(clip.id).inserted else { return }
+        guard availableClip(clip.id) != nil, exporting.insert(clip.id).inserted else { return }
         defer { exporting.remove(clip.id) }
         do {
             try await PHPhotoLibrary.shared().performChanges { _ = PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: clip.url) }
             warning = "已存到照片"
         } catch { warning = "无法存到照片，请检查权限和容量" }
     }
-    func remove(_ clip: Clip) {
+    private func remove(_ clip: Clip) {
         guard !locked else { return }
         guard !exporting.contains(clip.id) else { warning = "正在导出，暂不能删除"; return }
         do { try FileManager.default.removeItem(at: clip.url); library.clips.removeAll { $0.id == clip.id }; save() }
         catch { warning = "无法删除该文件" }
+    }
+    func cleanupCandidates(days: Int) -> [Clip] {
+        guard days > 0, !locked else { return [] }
+        let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+        return library.clips.filter { clip in
+            RecordingPolicy.canClean(date: clip.date, before: cutoff, favorite: clip.favorite == true,
+                                     pending: removals.contains(clip.id), exporting: exporting.contains(clip.id),
+                                     recordingStart: jobs[clip.source]?.start)
+        }
+    }
+
+    func cleanConfirmed(_ ids: Set<UUID>, days: Int) {
+        for clip in cleanupCandidates(days: days) where ids.contains(clip.id) { remove(clip) }
+        storage()
     }
     var spaceReserve: Int64 { 1_100_000_000 + Int64(max(0, jobs.count - 1)) * 100_000_000 }
     func ensureSpace() -> Bool {
@@ -546,10 +573,7 @@ final class Bridge: @unchecked Sendable {
         let days = defaults.integer(forKey: "retention")
         guard defaults.bool(forKey: "deleteOldest"), days > 0,
               Date().timeIntervalSince(lastCleanup ?? .distantPast) > 60,
-              let clip = library.clips.min(by: { $0.date < $1.date }),
-              clip.date < Date().addingTimeInterval(-Double(days) * 86400),
-              clip.id != trash?.id, !exporting.contains(clip.id),
-              !jobs.values.contains(where: { $0.channel.id == clip.source && clip.date >= $0.start }) else { return false }
+              let clip = cleanupCandidates(days: days).min(by: { $0.date < $1.date }) else { return false }
         lastCleanup = Date()
         remove(clip); storage(); return available > spaceReserve
     }

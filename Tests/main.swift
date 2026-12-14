@@ -1,6 +1,37 @@
 import Foundation
 
 let manual = UUID(), interrupted = UUID()
+let started = Date()
+var removals = PendingRemovals()
+let ticketA = removals.stage(manual)
+let ticketB = removals.stage(interrupted)
+precondition(removals.count == 2 && removals.contains(manual))
+precondition(removals.finish(manual, ticket: ticketA))
+precondition(removals.count == 1 && removals.contains(interrupted))
+removals.undoAll()
+precondition(removals.count == 0)
+let newTicket = removals.stage(interrupted)
+precondition(!removals.finish(interrupted, ticket: ticketB))
+precondition(removals.finish(interrupted, ticket: newTicket))
+precondition(!removals.finish(interrupted, ticket: newTicket))
+
+func eligible(date: Date, favorite: Bool = false, pending: Bool = false, exporting: Bool = false, recordingStart: Date? = nil) -> Bool {
+    RecordingPolicy.canClean(date: date, before: started, favorite: favorite, pending: pending,
+                             exporting: exporting, recordingStart: recordingStart)
+}
+let old = started.addingTimeInterval(-1)
+precondition(eligible(date: old))
+precondition(!eligible(date: started))
+precondition(!eligible(date: old, favorite: true))
+precondition(!eligible(date: old, pending: true))
+precondition(!eligible(date: old, exporting: true))
+precondition(!eligible(date: old, recordingStart: old))
+precondition(eligible(date: old, recordingStart: started))
+precondition(!RecordingPolicy.belongsToSession(clipSource: manual, clipDate: started, channel: manual, started: nil))
+precondition(!RecordingPolicy.belongsToSession(clipSource: manual, clipDate: started.addingTimeInterval(-1), channel: manual, started: started))
+precondition(!RecordingPolicy.belongsToSession(clipSource: interrupted, clipDate: started, channel: manual, started: started))
+precondition(RecordingPolicy.belongsToSession(clipSource: manual, clipDate: started, channel: manual, started: started))
+precondition(RecordingPolicy.belongsToSession(clipSource: manual, clipDate: started.addingTimeInterval(60), channel: manual, started: started))
 let legacy = RecordingPolicy.restore(stopped: nil, active: nil, pending: [interrupted, interrupted])
 precondition(legacy.interrupted == [interrupted] && legacy.held == [interrupted])
 let first = RecordingPolicy.restore(stopped: [manual], active: [interrupted], pending: [])

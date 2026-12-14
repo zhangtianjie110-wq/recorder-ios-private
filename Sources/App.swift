@@ -3,11 +3,11 @@ import LocalAuthentication
 import UserNotifications
 
 extension Color {
-    static let ocean = Color(red: 0.12, green: 0.25, blue: 0.69)
+    static let ocean = Color(red: 30/255, green: 64/255, blue: 175/255)
 }
 extension View {
     func panel(_ radius: CGFloat = 22) -> some View {
-        padding(16).background(.thinMaterial, in: RoundedRectangle(cornerRadius: radius))
+        padding(16).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius))
             .overlay(RoundedRectangle(cornerRadius: radius).stroke(.white.opacity(0.35)))
             .shadow(color: .black.opacity(0.05), radius: 12, y: 6)
     }
@@ -26,7 +26,7 @@ struct Root: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("appearance") private var appearance = 0
     @AppStorage("face") private var face = false
-    @AppStorage("interval") private var interval = 60
+    @AppStorage("interval") private var interval = 30
     @AppStorage("auto") private var automatic = true
     @AppStorage("quality") private var quality = 0
     @AppStorage("cellular") private var cellular = false
@@ -35,22 +35,36 @@ struct Root: View {
     @State private var section = 0
     @State private var showNotices = false
     @State private var playing: Clip?
-    @State private var focus: UUID?
+    @State private var adding = false
+    @State private var live: Channel?
+    @State private var mini = false
+    @State private var splash = true
+    @AppStorage("mini") private var allowMini = true
     var body: some View {
         TabView(selection: $tab) {
             Tab("首页", systemImage: "house", value: 0) {
-                Home(showNotices: $showNotices, focus: $focus) { section = 1; tab = 2 }
+                Home(showNotices: $showNotices, adding: $adding) { live = $0; mini = false }
             }
-            Tab("图库", systemImage: "photo", value: 1) { Gallery(playing: $playing) }
+            Tab("图库", systemImage: "photo", value: 1) { Gallery(playing: $playing) { tab = 0; adding = true } }
             Tab("设置", systemImage: "gearshape", value: 2) { SettingsView(section: $section) }
         }
-        .tint(.indigo)
+        .tint(.ocean)
+        .overlay {
+            if let live {
+                LiveView(channel: live, mini: $mini, close: { self.live = nil }, play: { playing = $0; self.live = nil }).id(live.id)
+            }
+        }
+        .onChange(of: allowMini) { if !allowMini && mini { live = nil } }
+        .onChange(of: store.library.channels.first(where: { $0.id == live?.id })?.url) {
+            if let live, !store.library.channels.contains(where: { $0.id == live.id && $0.url == live.url }) { self.live = nil }
+        }
+        .onChange(of: playing?.id) { if playing != nil { live = nil } }
         .sheet(isPresented: $showNotices) {
             Notices { item, galleryOnly in
                 showNotices = false
-                if let id = item.clip, let clip = store.library.clips.first(where: { $0.id == id }) {
-                    tab = 1; if !galleryOnly { playing = clip }
-                } else if let id = item.channel { tab = 0; focus = id }
+                if let id = item.clip {
+                    tab = 1; if !galleryOnly { playing = store.availableClip(id) }
+                } else if let source = store.library.channels.first(where: { $0.id == item.channel }) { tab = 0; mini = false; live = source }
                 else { tab = 2; section = 1 }
             }
         }
@@ -60,16 +74,28 @@ struct Root: View {
             if face && !unlocked {
                 ZStack {
                     Color(.systemBackground).ignoresSafeArea()
-                    Button("解锁录制助手", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
+                    Button("解锁随录", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
                 }
             }
         }
-        .alert("录制助手", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
+        .overlay {
+            if splash {
+                ZStack {
+                    Color(.systemBackground).ignoresSafeArea()
+                    VStack(spacing: 14) {
+                        Image("Brand").resizable().frame(width: 104, height: 104).clipShape(RoundedRectangle(cornerRadius: 24))
+                        Text("随录").font(.largeTitle.bold())
+                        Text("直播开播自动录制").foregroundStyle(.secondary)
+                    }
+                }.task { try? await Task.sleep(for: .milliseconds(550)); splash = false }
+            }
+        }
+        .alert("随录", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
             Button("知道了") { store.warning = nil }
         } message: { Text(store.warning ?? "") }
         .onChange(of: phase, initial: true) { _, value in
             if !store.jobs.isEmpty { store.log(value == .active ? "前台" : value == .background ? "后台" : "暂时离开") }
-            if value == .background && face { unlocked = false; showNotices = false; playing = nil }
+            if value == .background { live = nil }; if value == .background && face { unlocked = false; showNotices = false; playing = nil }
             if value == .active { store.storage() }
         }
         .onChange(of: cellular) { store.enforceNetwork() }
@@ -103,195 +129,164 @@ struct CapacityCard: View {
     }
 }
 
-struct Home: View {
-    @Environment(Recorder.self) private var store
-    @Binding var showNotices: Bool
-    @Binding var focus: UUID?
-    var storage: () -> Void
-    @State private var address = ""
-    @State private var duocai = false
-    @State private var updating: UUID?
-    @State private var saved = false
-    @State private var editing: UUID?
-    @State private var nickname = ""
-    @State private var first: Channel?
-    @State private var undo: Channel?
-    @State private var preview: Channel?
-    @AppStorage("reminded") private var reminded = false
-    private var channels: [Channel] { store.library.channels.filter { $0.saved == saved } }
+struct EmptyState<Actions: View>: View {
+    let icon: String
+    let title: String
+    let detail: String
+    @ViewBuilder var actions: () -> Actions
+
     var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                VStack(spacing: 15) {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text("自动录制").font(.caption).foregroundStyle(.secondary)
-                            Menu {
-                                Button("Stripchat") { duocai = false; updating = nil; address = "" }
-                                Button("多彩") { duocai = true; updating = nil; address = "" }
-                            } label: {
-                                HStack { Text(duocai ? "多彩" : "Stripchat").font(.largeTitle.bold()); Image(systemName: "chevron.down").font(.caption.bold()) }
-                            }.accessibilityLabel("切换添加来源")
-                        }
-                        Spacer()
-                        Button { showNotices = true } label: {
-                            Image(systemName: "bell").frame(width: 44, height: 44).background(.thinMaterial, in: Circle())
-                                .overlay(alignment: .topTrailing) {
-                                    let count = store.library.notices.filter(\.unread).count
-                                    if count > 0 { Text("\(count)").font(.caption2.bold()).padding(4).background(.red, in: Capsule()).foregroundStyle(.white) }
-                                }
-                        }.accessibilityLabel("通知")
-                    }
-                    Stats()
-                    Button(action: storage) { CapacityCard() }
-                    HStack {
-                        Image(systemName: "link").foregroundStyle(.secondary)
-                        TextField(duocai ? "粘贴多彩 RTMP(S) 授权地址" : "粘贴主播链接或直播直链", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().onSubmit(add)
-                        Button(action: add) { Image(systemName: "plus").font(.title2).frame(width: 44, height: 44).foregroundStyle(.white).background(Color.ocean, in: Circle()) }.accessibilityLabel("添加主播")
-                    }.padding(6).padding(.leading, 10).background(.regularMaterial, in: Capsule())
-                    if updating != nil { Button("取消更新地址") { updating = nil; address = "" } }
-                    Picker("列表", selection: $saved) {
-                        Text("监控中 \(store.library.channels.filter { !$0.saved }.count)").tag(false)
-                        Text("已保存 \(store.library.channels.filter(\.saved).count)").tag(true)
-                    }.pickerStyle(.segmented)
-                }.buttonStyle(.plain).listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 12, trailing: 20)).listRowBackground(Color.clear).listRowSeparator(.hidden)
-                if channels.isEmpty {
-                    ContentUnavailableView(saved ? "已保存列表是空的" : "还没有监控中的主播", systemImage: "video", description: Text(saved ? "在监控中向左滑动即可移入" : "粘贴已授权的主页、HLS 或 RTMP(S) 地址"))
-                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
+        GeometryReader { bounds in
+            ScrollView {
+                VStack(spacing: 12) {
+                    Image(systemName: icon)
+                        .font(.system(size: 42, weight: .medium))
+                        .foregroundStyle(Color.ocean)
+                        .frame(width: 72, height: 72).panel(34)
+                        .accessibilityHidden(true).padding(.bottom, 6)
+                    Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary).lineSpacing(4)
+                    actions().padding(.top, 10).buttonBorderShape(.capsule).controlSize(.large)
                 }
-                ForEach(channels) { channel in
-                    row(channel).id(channel.id).buttonStyle(.plain).listRowBackground(Color.clear).listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
-                        .swipeActions(allowsFullSwipe: false) {
-                            if store.jobs[channel.id] == nil {
-                                if channel.direct || channel.missingAddress || !channel.profile {
-                                    Button("更新地址", systemImage: "link") {
-                                        duocai = channel.duocai == true; updating = channel.id; address = ""; undo = nil
-                                        store.warning = "在顶部粘贴新授权地址并点＋，原昵称和录像会保留"
-                                    }.tint(.teal)
-                                }
-                                Button("删除", systemImage: "trash", role: .destructive) { change(channel, delete: true) }
-                                if !saved { Button("已保存", systemImage: "archivebox") { change(channel) }.tint(.orange) }
-                            }
-                            Button("改名", systemImage: "pencil") { editing = channel.id; nickname = channel.name }.tint(.blue)
-                        }
-                }
-            }.listStyle(.plain).scrollContentBackground(.hidden).backdrop().scrollDismissesKeyboard(.interactively)
-            .onChange(of: focus, initial: true) { _, id in
-                if let id { saved = store.library.channels.first { $0.id == id }?.saved ?? false; Task { await Task.yield(); proxy.scrollTo(id); focus = nil } }
-            }
+                .multilineTextAlignment(.center).padding(.horizontal, 20).padding(.vertical, 20)
+                .frame(maxWidth: .infinity, minHeight: max(0, bounds.size.height - 40))
+            }.scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.immediately)
         }
-        .safeAreaInset(edge: .bottom) {
-            if let undo { Button("已更新主播列表 · 撤销") {
-                guard store.jobs[undo.id] == nil, !store.library.channels.contains(where: { $0.id != undo.id && $0.key == undo.key }) else { self.undo = nil; return }
-                store.library.channels.removeAll { $0.id == undo.id }; store.library.channels.append(undo); store.save(); self.undo = nil
-            }.buttonStyle(.borderedProminent).task(id: undo.id) { try? await Task.sleep(for: .seconds(3)); if !Task.isCancelled { self.undo = nil } } }
-        }
-        .sheet(item: $preview) { channel in LiveView(channel: channel) }
-        .alert("录制时请留在 App 里", isPresented: Binding(get: { first != nil }, set: { if !$0 { first = nil } })) {
-            if let first { Button("开始录制") { reminded = true; store.start(first) } }
-            Button("取消", role: .cancel) {}
-        } message: { Text("未获后台许可时会保持常亮。锁屏或切换应用仍可能中断录制。") }
-    }
-    func row(_ channel: Channel) -> some View {
-        let job = store.jobs[channel.id]
-        let last = store.library.clips.first { $0.source == channel.id }?.date.formatted(date: .numeric, time: .omitted) ?? "暂无"
-        return HStack {
-            Text(String(channel.name.suffix(1)).uppercased()).bold().frame(width: 40, height: 40).background(.indigo.opacity(0.12), in: Circle())
-            if editing == channel.id {
-                TextField("昵称", text: $nickname).onSubmit { rename(channel) }
-                Button("完成") { rename(channel) }
-            } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(channel.name).bold().lineLimit(1)
-                    HStack(spacing: 5) {
-                        Circle().fill(job != nil ? Color.red : store.online.contains(channel.id) ? .orange : .gray).frame(width: 7, height: 7)
-                        if let job { Text("\(job.status) · \(job.seconds.clock) · \(sizeText(job.bytes))") }
-                        else if channel.direct { Text("\(channel.directLabel) · \(channel.expired ? "地址已过期，左滑更新" : saved ? "上次录制 \(last)" : store.states[channel.id] ?? "手动录制")") }
-                        else { Text(saved ? "上次录制 \(last)" : store.states[channel.id] ?? (store.permitted ? "等待检测" : "等待 Wi-Fi")) }
-                    }.font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }.contentShape(Rectangle()).onTapGesture { if !saved { preview = channel } }
-                    .accessibilityHint("轻点预览直播")
-                Spacer()
-                Button {
-                    if saved { change(channel) } else if let job { job.stop() }
-                    else if !reminded { first = channel } else { store.start(channel) }
-                } label: {
-                    Image(systemName: saved ? "plus" : job == nil ? "play.fill" : "stop.fill").frame(width: 44, height: 44).background((job == nil ? Color.indigo : .red).opacity(0.13), in: Circle()).foregroundStyle(job == nil ? Color.indigo : .red)
-                }.accessibilityLabel(saved ? "加入监控" : job == nil ? "开始录制" : "停止录制")
-            }
-        }.padding(7).background(.regularMaterial, in: Capsule())
-    }
-    func add() {
-        var input = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        if input.range(of: "^[a-zA-Z0-9_-]+$", options: .regularExpression) != nil { input = "https://stripchat.com/" + input }
-        if input.hasPrefix("stripchat.com/") { input = "https://" + input }
-        guard let url = URL(string: input), let host = url.host?.lowercased(), !url.lastPathComponent.isEmpty, url.user == nil, url.password == nil,
-              ["rtmp", "rtmps"].contains(url.scheme ?? "") || (url.scheme == "https" && (host == "stripchat.com" || host.hasSuffix(".stripchat.com") || url.pathExtension.lowercased() == "m3u8")) else {
-            store.warning = "请粘贴有效的主播主页、HTTPS m3u8 或 RTMP(S) 链接"; return
-        }
-        var item = Channel(name: host, url: url)
-        if duocai || store.library.channels.first(where: { $0.id == updating })?.direct == true {
-            guard item.direct, !url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).isEmpty else {
-                store.warning = "请粘贴授权 RTMP 或 RTMPS 直链，不能使用网页链接"; return
-            }
-        }
-        guard !item.expired else { store.warning = "地址已过期，请使用新的授权地址"; return }
-        item.duocai = duocai
-        if let updating {
-            guard let index = store.library.channels.firstIndex(where: { $0.id == updating }), store.jobs[updating] == nil,
-                  !store.library.channels.contains(where: { $0.id != updating && $0.key == item.key }) else {
-                store.warning = "任务不存在、正在录制或该链接已添加"; return
-            }
-            let old = store.library.channels[index]
-            item.id = old.id; item.name = old.name; item.saved = old.saved; item.duocai = old.duocai
-            store.library.channels[index] = item; store.states[updating] = nil; store.online.remove(updating); store.save()
-            self.updating = nil; address = ""; undo = nil; return
-        }
-        item.name = item.profile ? url.lastPathComponent : "\(host) · \(store.library.channels.count + 1)"
-        if duocai { item.name = "多彩 · \(store.library.channels.count + 1)" }
-        guard !store.library.channels.contains(where: { $0.key == item.key }) else { store.warning = "该来源已在列表中"; return }
-        undo = nil; saved = false; address = ""; store.library.channels.append(item); store.save()
-        Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
-    }
-    func rename(_ channel: Channel) {
-        let value = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let index = store.library.channels.firstIndex(where: { $0.id == channel.id }), !value.isEmpty {
-            store.library.channels[index].name = value; store.save()
-        }
-        editing = nil
-    }
-    func change(_ channel: Channel, delete: Bool = false) {
-        guard store.jobs[channel.id] == nil, let index = store.library.channels.firstIndex(where: { $0.id == channel.id }) else { return }
-        undo = channel; store.online.remove(channel.id)
-        if delete { store.library.channels.remove(at: index) } else { store.library.channels[index].saved.toggle() }
-        store.save()
     }
 }
 
-struct Stats: View {
+struct Home: View {
     @Environment(Recorder.self) private var store
-    var body: some View {
-        let today = store.library.clips.filter { Calendar.current.isDateInToday($0.date) }.reduce(0.0) { $0 + $1.seconds }
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text("录制中").font(.caption).foregroundStyle(.secondary)
-                Text("\(store.jobs.count)").font(.largeTitle.bold()); Spacer()
-                if store.jobs.isEmpty { Text("暂无录制").foregroundStyle(.secondary) }
-                ForEach(Array(store.jobs.values.sorted { $0.start < $1.start }.prefix(2)), id: \.channel.id) { job in
-                    Text(job.channel.name).lineLimit(1).font(.caption.bold()); Text(job.seconds.clock).monospacedDigit().foregroundStyle(.indigo)
-                }
-                if store.jobs.count > 2 { Text("还有 \(store.jobs.count - 2) 个").font(.caption) }
-            }.frame(maxWidth: .infinity, alignment: .leading).panel()
-            VStack(spacing: 10) {
-                metric("直播中", "\(store.online.count)")
-                metric("今日时长", today.clock)
-            }
-        }.frame(minHeight: 176)
+    @Binding var showNotices: Bool
+    @Binding var adding: Bool
+    let preview: (Channel) -> Void
+    @State private var query = ""
+    @State private var filter = 0
+    @State private var selected: Channel?
+    @State private var editing: Channel?
+    @State private var linkFirst = false
+    @State private var deleting: Channel?
+    @State private var archived = false
+    @AppStorage("auto") private var automatic = true
+    @Environment(\.scenePhase) private var phase
+    private let titles = ["全部", "直播中", "录制中", "未开播"]
+    private var matches: [Channel] {
+        store.library.channels.filter { $0.saved == archived && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.handle.localizedCaseInsensitiveContains(query)) }.sorted { $0.pinned == true && $1.pinned != true }
     }
-    func metric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.caption).foregroundStyle(.secondary); Text(value).font(.title2.bold()).minimumScaleFactor(0.65).lineLimit(1)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading).panel()
+    func accepts(_ channel: Channel, _ index: Int) -> Bool {
+        let busy = store.jobs[channel.id] != nil
+        let online = store.online.contains(channel.id) || busy
+        switch index {
+        case 1: return online
+        case 2: return busy
+        case 3: return !online && !channel.direct
+        default: return true
+        }
+    }
+    var body: some View {
+        let list = matches
+        let visible = filter == 0 ? list : list.filter { accepts($0, filter) }
+        VStack(spacing: 16) {
+            HStack {
+                Text(archived ? "已保存" : "主播").font(.largeTitle.bold()); Spacer()
+                if store.library.channels.contains(where: \.saved) {
+                    Button(archived ? "返回" : "已保存") { archived.toggle(); filter = 0 }
+                }
+                Button { adding = true } label: { Image(systemName: "plus").font(.title3.bold()).frame(width: 44,height: 44).background(Color.ocean,in: Circle()).foregroundStyle(.white) }.accessibilityLabel("添加主播")
+                Button { showNotices = true } label: {
+                    Image(systemName: "bell").frame(width: 44,height: 44).background(.regularMaterial,in: Circle()).overlay(alignment: .topTrailing) {
+                        let count = store.library.notices.filter(\.unread).count
+                        if count > 0 { Text("\(count)").font(.caption2.bold()).padding(4).foregroundStyle(.white).background(.red,in: Circle()) }
+                    }
+                }.accessibilityLabel("通知")
+            }
+            if !store.permitted { Label(store.connected ? "等待 Wi-Fi 连接" : "网络已断开，恢复后自动重连", systemImage:"wifi.slash").font(.footnote).foregroundStyle(.orange).frame(maxWidth:.infinity).padding(10).background(.orange.opacity(0.1),in: Capsule()) }
+            HStack {
+                Image(systemName: "magnifyingglass")
+                TextField("搜索主播", text: $query).autocorrectionDisabled().textInputAutocapitalization(.never)
+                if !query.isEmpty { Button("清除", systemImage: "xmark.circle.fill") { query = "" }.labelStyle(.iconOnly) }
+            }.padding(13).background(.regularMaterial, in: Capsule())
+            if store.library.channels.contains(where: { $0.saved == archived }) {
+                ScrollView(.horizontal, showsIndicators:false) {
+                    HStack { ForEach(titles.indices,id:\.self) { index in
+                        let count = index == 0 ? list.count : list.reduce(0) { $0 + (accepts($1, index) ? 1 : 0) }
+                        FilterChip(text:"\(titles[index]) \(count)", active:filter == index) { filter = index }
+                    } }
+                }
+            }
+            if visible.isEmpty {
+                emptyHome(noMatches: list.isEmpty)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:10),count:3),spacing:16) {
+                        ForEach(visible) { channel in
+                            VStack(alignment:.leading,spacing:6) {
+                                Poster(channel:channel).aspectRatio(0.73,contentMode:.fit)
+                                HStack(spacing:3) { if channel.pinned == true { Image(systemName:"pin.fill").foregroundStyle(Color.ocean) }; Text(channel.name).lineLimit(1) }.font(.caption.bold())
+                            }.opacity(store.permitted ? 1 : 0.5).contentShape(Rectangle())
+                            .onLongPressGesture { UIImpactFeedbackGenerator(style:.light).impactOccurred();selected = channel }
+                            .onTapGesture {
+                                if archived { update(channel) { $0.saved = false };archived = false }
+                                else if channel.direct || accepts(channel,1) { preview(channel) }
+                                else if store.states[channel.id] == "未开播" {store.warning = store.defaults.bool(forKey:"auto") ? "开播后会自动录制" : "主播暂未开播"}
+                                else { store.warning = store.states[channel.id] ?? "等待开播检测" }
+                            }
+                        }
+                    }
+                }.scrollDismissesKeyboard(.immediately)
+            }
+        }.padding(.horizontal,20).padding(.top,12).backdrop()
+        .sheet(isPresented:$adding) { ChannelForm(existing:nil, seed:query, linkFirst:true, done:{query = "";filter = 0;archived = false}, remove:{}).presentationDetents([.medium,.large]) }
+        .overlay {
+            if let selected { menu(selected) }
+            if let editing { ModalCard(close:{self.editing = nil}) { ChannelForm(existing:editing,seed:"",linkFirst:linkFirst,done:{self.editing = nil},remove:{deleting = editing}) } }
+        }
+        .alert("删除主播？已保存的录像不会删除。",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting = nil}})) {
+            Button("删除",role:.destructive) {
+                if let deleting, store.jobs[deleting.id] == nil { store.library.channels.removeAll { $0.id == deleting.id };store.online.remove(deleting.id);store.save();editing = nil;selected = nil }
+            }
+            Button("取消",role:.cancel) {}
+        }
+        .onChange(of:phase) { if phase == .background { adding = false;editing = nil;selected = nil;deleting = nil } }
+    }
+    @ViewBuilder private func emptyHome(noMatches: Bool) -> some View {
+        if !noMatches {
+            let recording = filter == 2
+            EmptyState(icon: recording ? "moon" : "person.2",
+                       title: recording ? "现在没有在录制" : "暂无符合条件的主播",
+                       detail: recording && automatic ? "主播开播后会自动开始录制，\n这里会显示录制中的主播。" : "试试其他筛选条件。") {
+                Button("查看全部主播") { filter = 0; query = "" }.buttonStyle(.bordered)
+            }
+        } else if !query.isEmpty {
+            EmptyState(icon: "magnifyingglass", title: "没有找到“\(query)”", detail: "换个名字或用户名再试试。") {
+                Button("添加这个主播") { adding = true }.buttonStyle(.bordered)
+            }
+        } else {
+            EmptyState(icon: "person.2", title: "还没有主播",
+                       detail: automatic ? "点下面的按钮粘贴主播链接，\n开播后会自动开始录制。" : "点下面的按钮粘贴主播链接，\n开播后可手动开始录制。") {
+                Button("添加主播", systemImage: "plus") { adding = true }
+                    .buttonStyle(.borderedProminent).accessibilityIdentifier("emptyAdd")
+            }
+        }
+    }
+
+    func update(_ channel:Channel, change:(inout Channel)->Void) {
+        if let index = store.library.channels.firstIndex(where:{$0.id == channel.id}) {change(&store.library.channels[index]);store.save()}
+    }
+    func menu(_ channel: Channel) -> some View {
+        let total = store.library.clips.filter { $0.source == channel.id && Calendar.current.isDateInToday($0.date) }.reduce(Int64(0)) {$0 + $1.bytes}
+        return ModalCard(close:{selected = nil}) {
+            Poster(channel:channel).frame(height:190).overlay(alignment:.bottomLeading){Text(channel.name).bold().padding()}
+            HStack {Text(channel.handle);Spacer();Text("今日已录 \(sizeText(total))")}.font(.caption).foregroundStyle(.secondary)
+            HStack {
+                action("编辑","pencil") {linkFirst = false;editing = channel;selected = nil}
+                action("改链接","link") {linkFirst = true;editing = channel;selected = nil}
+                action(channel.pinned == true ? "取消置顶" : "置顶","pin") {update(channel){$0.pinned = $0.pinned != true};selected = nil}
+                action("删除","trash"){deleting = channel}.foregroundStyle(.red).disabled(store.jobs[channel.id] != nil)
+            }
+        }
+    }
+    func action(_ title:String,_ icon:String,run:@escaping ()->Void)->some View {
+        Button(action:run){VStack { Image(systemName:icon);Text(title).font(.caption.bold()) }.frame(maxWidth:.infinity).padding(.vertical,12).background(.secondary.opacity(0.1),in:RoundedRectangle(cornerRadius:14))}.buttonStyle(.plain)
     }
 }
