@@ -7,6 +7,10 @@ name: Recorder iOS validation
         type: choice
         default: check
         options: [check, simulator, ipa]
+      upload_screenshots:
+        description: Upload simulator screenshots after launch checks
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -20,7 +24,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
       - uses: actions/upload-artifact@v4
-        if: inputs.mode == 'simulator'
+        if: inputs.mode == 'simulator' && inputs.upload_screenshots
         with:
           name: Recorder-simulator-home
           path: build/home-*.png
