@@ -25,7 +25,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: 随录
+        CFBundleDisplayName: 时针
         NSSupportsLiveActivities: true
         NSFaceIDUsageDescription: 解锁私人录像与主播列表
         NSPhotoLibraryAddUsageDescription: 将选定的录像保存至照片

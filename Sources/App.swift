@@ -33,16 +33,20 @@ extension View {
 }
 
 private struct LaunchBrand: View {
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
+        let dark = scheme == .dark
         ZStack {
-            Color(uiColor: .systemBackground)
-            VStack(spacing: 16) {
-                Image("Brand").resizable().frame(width: 110, height: 110).clipShape(RoundedRectangle(cornerRadius: 25))
-                    .shadow(color: Color(red: 30/255, green: 64/255, blue: 175/255).opacity(0.28), radius: 15, y: 6).accessibilityHidden(true)
-                Text("随录").font(.system(size: 26, weight: .bold)).tracking(1.56)
+            (dark ? Color(red: 11/255, green: 16/255, blue: 32/255) : Color(red: 251/255, green: 252/255, blue: 254/255))
+            RadialGradient(colors: [Color(red: 253/255, green: 230/255, blue: 138/255).opacity(dark ? 0.15 : 0.35), .clear], center: UnitPoint(x: 0.16, y: 0.08), startRadius: 24, endRadius: 255)
+            RadialGradient(colors: [Color(red: 249/255, green: 115/255, blue: 22/255).opacity(dark ? 0.18 : 0.25), .clear], center: UnitPoint(x: 0.85, y: 0.69), startRadius: 20, endRadius: 260)
+            VStack(spacing: 18) {
+                Image("Brand").resizable().frame(width: 112, height: 112).clipShape(RoundedRectangle(cornerRadius: 25))
+                    .shadow(color: .black.opacity(0.22), radius: 15, y: 6).accessibilityHidden(true)
+                Text("时针").font(.system(size: 30, weight: .bold)).tracking(3.6)
             }
         }.ignoresSafeArea().overlay(alignment: .bottom) {
-            Text("开播自动录 · 随时回看").font(.caption).foregroundStyle(.secondary).padding(.bottom, 26)
+            Text("准点不错过").font(.footnote).tracking(2.6).foregroundStyle(.secondary).padding(.bottom, 26)
         }
     }
 }
@@ -111,7 +115,7 @@ struct Root: View {
             if face && !unlocked {
                 ZStack {
                     Color(.systemBackground).ignoresSafeArea()
-                    Button("解锁随录", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
+                    Button("解锁时针", systemImage: "faceid") { authenticate() }.buttonStyle(.borderedProminent)
                 }
             }
         }
@@ -122,7 +126,7 @@ struct Root: View {
             }
         }
         .privacyShield()
-        .alert("随录", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
+        .alert("时针", isPresented: Binding(get: { store.warning != nil && (!face || unlocked) }, set: { if !$0 { store.warning = nil } })) {
             Button("知道了") { store.warning = nil }
         } message: { Text(store.warning ?? "") }
         .onChange(of: phase, initial: true) { _, value in
@@ -351,11 +355,27 @@ struct Home: View {
                 }
                 Divider().frame(height: 18)
                 Button("删除", systemImage: "trash", role: .destructive) { deleting = channel }.disabled(busy).tint(.red)
-            }.labelStyle(.titleAndIcon).font(.subheadline.bold()).buttonStyle(.borderless)
-                .buttonSizing(.flexible).frame(width: width, height: 50).background(.regularMaterial, in: Capsule())
+            }.labelStyle(PosterActionLabelStyle()).font(.subheadline.bold()).buttonStyle(.borderless)
+                .frame(width: width, height: 50).background(.regularMaterial, in: Capsule())
                 .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
                 .position(x: center, y: above ? rect.minY - 46 : rect.maxY + 46)
         }.accessibilityAction(.escape) { selected = nil }
+    }
+}
+
+private struct PosterActionLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                configuration.icon
+                configuration.title
+            }.fixedSize()
+            configuration.title.minimumScaleFactor(0.65)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 4)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
     }
 }
 

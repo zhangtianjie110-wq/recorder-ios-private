@@ -40,9 +40,10 @@ jobs:
           set -euo pipefail
           unzip -tq build/Recorder.ipa
           unzip -p build/Recorder.ipa Payload/Recorder.app/Info.plist | plutil -lint -
+          unzip -p build/Recorder.ipa Payload/Recorder.app/Info.plist | plutil -extract CFBundleDisplayName raw - | grep -Fx '时针'
           unzip -Z1 build/Recorder.ipa | grep -Fx 'Payload/Recorder.app/Recorder'
           shasum -a 256 build/Recorder.ipa > build/Recorder.ipa.sha256
           gh release create "test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            --draft --target "$GITHUB_SHA" --title "随录 · 未签名测试包 #$GITHUB_RUN_NUMBER" \
+            --draft --target "$GITHUB_SHA" --title "时针 · 未签名测试包 #$GITHUB_RUN_NUMBER" \
             --notes "Unsigned iPhone test build. iOS 26+. Commit: $GITHUB_SHA" \
             build/Recorder.ipa build/Recorder.ipa.sha256
