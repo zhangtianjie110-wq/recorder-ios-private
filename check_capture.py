@@ -51,12 +51,12 @@ def record(lib, url, path, container):
         lib.capture_destroy(capture)
 
 
-def verify(path, interrupted):
+def verify(path, interrupted, segmented=False):
     info = json.loads(command('ffprobe', '-v', 'error', '-count_frames', '-show_entries',
                               'stream=codec_type,nb_read_frames,duration', '-of', 'json', str(path)))
     tracks = {stream['codec_type']: stream for stream in info['streams']}
     frames = int(tracks['video']['nb_read_frames'])
-    if not (30 <= frames < 120 if interrupted else frames == 120):
+    if not (frames > 0 if segmented else (30 <= frames < 120 if interrupted else frames == 120)):
         raise AssertionError((path.name, tracks))
     if int(tracks['audio']['nb_read_frames']) < 1:
         raise AssertionError('empty audio')
@@ -65,6 +65,59 @@ def verify(path, interrupted):
         raise AssertionError((path.name, skew))
     command('ffmpeg', '-v', 'error', '-xerror', '-i', str(path), '-f', 'null', '-')
     return frames, round(skew, 3)
+
+
+def check_segments(folder, lib):
+    def hashes(path):
+        output = command('ffmpeg', '-v', 'error', '-i', str(path), '-map', '0:v',
+                         '-fps_mode', 'passthrough', '-f', 'framemd5', '-')
+        return [row.split(b',')[-1].strip() for row in output.splitlines() if not row.startswith(b'#')]
+
+    sample = folder / 'source.ts'
+    sample.write_bytes(fixture('mpegts'))
+    try:
+        expected = hashes(sample)
+        if lib is None:
+            command('ffmpeg', '-v', 'error', '-i', str(sample), '-c', 'copy', '-bsf:a', 'aac_adtstoasc',
+                    '-f', 'segment', '-segment_time', '2', '-reset_timestamps', '1', str(folder / 'part%02d.mp4'))
+        else:
+            capture = lib.capture_create()
+            if not capture:
+                raise MemoryError('capture_create')
+            try:
+                with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(1) as worker:
+                    server.bind(('127.0.0.1', 0))
+                    server.listen(1)
+                    server.settimeout(12)
+                    address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+
+                    def send_sample():
+                        peer, _ = server.accept()
+                        with peer:
+                            peer.settimeout(12)
+                            peer.sendall(sample.read_bytes())
+
+                    sender = worker.submit(send_sample)
+                    for index in range(8):
+                        path = folder / f'part{index:02d}.mp4'
+                        result = lib.capture_run(capture, address, bytes(path), 1024, 20, 0)
+                        if result == 2:
+                            break
+                        if result != 1:
+                            raise RuntimeError(f'split failed: {result}')
+                    else:
+                        raise RuntimeError('split did not finish')
+                    sender.result()
+            finally:
+                lib.capture_destroy(capture)
+        parts = sorted(folder.glob('part*.mp4'))
+        counts = [verify(part, False, segmented=True) for part in parts]
+        actual = [digest for part in parts for digest in hashes(part)]
+        if len(parts) < 2 or len(expected) != 120 or actual != expected:
+            raise AssertionError((len(expected), len(actual), counts))
+        print('Ordered video frame hashes match:', len(actual), counts)
+    finally:
+        sample.unlink()
 
 
 def run(folder, lib, count):
@@ -116,6 +169,7 @@ if __name__ == '__main__':
         print('FFmpeg CLI baseline' if options.cli else 'Media.c native')
         for concurrency in (1, 3, 5):
             run(root, engine, concurrency)
+        check_segments(root, engine)
     finally:
         for output in root.glob('*.mp4'):
             output.unlink()
