@@ -11,6 +11,10 @@ name: Recorder iOS validation
         description: Upload simulator screenshots after launch checks
         type: boolean
         default: false
+      log_screenshots:
+        description: Include both home screenshots in readable CI logs instead of artifacts
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -27,8 +31,19 @@ jobs:
       - run: bash build.sh "$MODE"
         env:
           MODE: ${{ inputs.mode }}
+      - name: Export simulator screenshots to logs
+        if: inputs.mode == 'simulator' && inputs.log_screenshots
+        shell: python
+        run: |
+          import base64, hashlib, pathlib
+          for theme in ('light', 'dark'):
+              image = pathlib.Path(f'build/home-{theme}.png').read_bytes()
+              digest = hashlib.sha256(image).hexdigest()
+              for offset in range(0, len(image), 3072):
+                  data = base64.b64encode(image[offset:offset+3072]).decode('ascii')
+                  print(f'SUILU_PNG:{theme}:{offset}:{digest}:{data}')
       - uses: actions/upload-artifact@v4
-        if: inputs.mode == 'simulator' && inputs.upload_screenshots
+        if: inputs.mode == 'simulator' && inputs.upload_screenshots && !inputs.log_screenshots
         with:
           name: Recorder-simulator-home
           path: build/home-*.png
