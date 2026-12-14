@@ -681,18 +681,26 @@ struct SettingsView: View {
 
     private var clockControls: some View {
         VStack(spacing: 10) {
-            Button { hideClockIcon.toggle() } label: {
-                HStack {
-                    if !hideClockIcon { Image(systemName: "clock").bold() }
-                    Spacer()
-                    Text("01:12:08").bold().monospacedDigit()
-                }.padding(.horizontal, 18).frame(height: 44).foregroundStyle(.orange).background(.black, in: Capsule())
-            }.buttonStyle(.plain).accessibilityLabel("计时图标").accessibilityValue(hideClockIcon ? "已隐藏" : "已显示")
-            .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { value in
-                let delta = value.translation
-                guard abs(delta.width) > 36, abs(delta.width) > 2 * abs(delta.height) else { return }
-                hideClockIcon = delta.width < 0
+            HStack {
+                if !hideClockIcon { Image(systemName: "clock").bold() }
+                Spacer()
+                Text("01:12:08").bold().monospacedDigit()
+            }.padding(.horizontal, 18).frame(height: 44).foregroundStyle(.orange).background(.black, in: Capsule())
+            .contentShape(Rectangle())
+            .simultaneousGesture(DragGesture(minimumDistance: 10).exclusively(before: TapGesture()).onEnded { gesture in
+                switch gesture {
+                case .first(let drag):
+                    let delta = drag.translation
+                    guard abs(delta.width) > 36, abs(delta.width) > 2 * abs(delta.height) else { return }
+                    hideClockIcon = delta.width < 0
+                case .second:
+                    hideClockIcon.toggle()
+                }
             })
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("计时图标").accessibilityValue(hideClockIcon ? "已隐藏" : "已显示")
+            .accessibilityAction { hideClockIcon.toggle() }
             .onChange(of: hideClockIcon) { store.syncClock(reportFailure: true) }
             Text(hideClockIcon ? "计时样式预览 · 右滑或轻点显示图标" : "计时样式预览 · 左滑或轻点隐藏图标")
                 .font(.caption).foregroundStyle(.secondary)

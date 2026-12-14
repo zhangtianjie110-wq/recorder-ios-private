@@ -44,11 +44,18 @@ final class InteractionTests: XCTestCase {
         let clock = app.switches["clockActivity"]
         tap(clock)
         let icon = app.buttons["计时图标"]
-        XCTAssertTrue(icon.waitForExistence(timeout: 5))
+        XCTAssertTrue(icon.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(icon.value as? String, "已显示")
         icon.swipeLeft()
         XCTAssertTrue(app.staticTexts["计时样式预览 · 右滑或轻点显示图标"].waitForExistence(timeout: 3))
+        XCTAssertEqual(icon.value as? String, "已隐藏")
         icon.swipeRight()
         XCTAssertTrue(app.staticTexts["计时样式预览 · 左滑或轻点隐藏图标"].waitForExistence(timeout: 3))
+        XCTAssertEqual(icon.value as? String, "已显示")
+        tap(icon)
+        XCTAssertEqual(icon.value as? String, "已隐藏")
+        tap(icon)
+        XCTAssertEqual(icon.value as? String, "已显示")
         tap(clock)
         let mini = app.switches["小窗播放"]
         XCTAssertTrue(mini.waitForExistence(timeout: 5))
