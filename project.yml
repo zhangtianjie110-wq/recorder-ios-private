@@ -1,0 +1,30 @@
+name: Recorder
+options:
+  deploymentTarget:
+    iOS: '26.0'
+targets:
+  Recorder:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.personal.localrecorder
+        SWIFT_VERSION: '5.0'
+        TARGETED_DEVICE_FAMILY: '1'
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Media.h
+        HEADER_SEARCH_PATHS: '$(SRCROOT)/vendor/include'
+        LIBRARY_SEARCH_PATHS: '$(SRCROOT)/vendor/lib'
+        OTHER_LDFLAGS: '-lavformat -lavcodec -lavutil -lz -lbz2 -liconv -framework Security -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework AudioToolbox -framework VideoToolbox'
+        MARKETING_VERSION: '0.1'
+        CURRENT_PROJECT_VERSION: '1'
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: 录制助手
+        NSFaceIDUsageDescription: 解锁私人录像与主播列表
+        NSPhotoLibraryAddUsageDescription: 将选定的录像保存至照片
+        UILaunchScreen: {}
+        UIBackgroundModes: [processing]
+        BGTaskSchedulerPermittedIdentifiers: ['$(PRODUCT_BUNDLE_IDENTIFIER).record.*']
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
