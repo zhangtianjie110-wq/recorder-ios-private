@@ -25,7 +25,7 @@ struct StreamIssue: LocalizedError {
 }
 
 struct Playlist {
-    var variants: [(height: Int, url: URL)] = []
+    var variants: [HLSVariant] = []
     var hasMedia = false
     var ended = false
 
@@ -41,11 +41,10 @@ struct Playlist {
             return url
         }
         var duration: Double?
-        var height: Int?
+        var variantInfo: String?
         for line in lines {
             if line.hasPrefix("#EXT-X-STREAM-INF:") {
-                let resolution = line.components(separatedBy: "RESOLUTION=").dropFirst().first?.split(separator: ",").first
-                height = Int(resolution?.split(separator: "x").last ?? "0") ?? 0
+                variantInfo = line
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
                 guard let value = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)), value >= 0,
                       value < Int.max - lines.count else { throw StreamIssue("分片序号无效") }
@@ -62,9 +61,9 @@ struct Playlist {
                 duration = Double(line.dropFirst(8).split(separator: ",").first ?? "")
             } else if line == "#EXT-X-ENDLIST" { ended = true }
             else if !line.isEmpty && !line.hasPrefix("#") {
-                if let size = height {
-                    variants.append((size, try link(line)))
-                    height = nil
+                if let info = variantInfo {
+                    variants.append(HLSVariant(info: info, url: try link(line)))
+                    variantInfo = nil
                 } else {
                     guard let seconds = duration, seconds.isFinite, seconds > 0, seconds <= 600 else {
                         throw StreamIssue("播放列表分片时长无效")
@@ -110,9 +109,9 @@ actor StreamReader {
     }
     deinit { session.invalidateAndCancel() }
 
-    private func load(_ address: URL, limit: Int) async throws -> (data: Data, url: URL) {
+    private func load(_ request: URLRequest, limit: Int) async throws -> (data: Data, url: URL) {
         try Task.checkCancellation()
-        let (file, response) = try await session.download(from: address, delegate: DownloadLimit(limit))
+        let (file, response) = try await session.download(for: request, delegate: DownloadLimit(limit))
         defer { try? FileManager.default.removeItem(at: file) }
         try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse, let finalURL = http.url,
@@ -132,21 +131,19 @@ actor StreamReader {
     }
 
     private func resolve(_ url: URL, quality: Int) async throws -> (URL, Playlist) {
-        let master = try await load(url, limit: 2_000_000)
+        let master = try await load(URLRequest(url: url), limit: 2_000_000)
         let first = try Playlist(master.data, base: master.url)
-        guard !first.variants.isEmpty else { return (master.url, first) }
-        let sorted = first.variants.sorted { $0.height > $1.height }
-        let selected = sorted.first { quality == 0 || $0.height <= quality } ?? sorted[sorted.count - 1]
-        let media = try await load(selected.url, limit: 2_000_000)
+        guard let selected = HLSVariant.select(first.variants, quality: quality) else { return (master.url, first) }
+        let media = try await load(URLRequest(url: selected.url), limit: 2_000_000)
         return (media.url, try Playlist(media.data, base: media.url))
     }
 
-    func inspect(_ channel: Channel, quality: Int, preview: Bool = false) async throws -> URL? {
+    func inspect(_ channel: Channel, quality: Int) async throws -> URL? {
         guard !channel.missingAddress else { throw StreamIssue("请更新授权地址") }
         if channel.direct { return channel.url }
         var address = channel.url
         if channel.profile {
-            let response = try await load(address, limit: 6_000_000)
+            let response = try await load(ProfileSnapshot.request(for: address), limit: 6_000_000)
             let source = String(decoding: response.data, as: UTF8.self)
             guard let profile = ProfileSnapshot(page: source) else {
                 throw StreamIssue("主页未返回可识别的主播信息，请检查主页链接")
@@ -186,7 +183,7 @@ actor StreamReader {
                 return nil
             }
             guard playlist.hasMedia else { throw StreamIssue("播放列表暂时没有可用分片", transient: true) }
-            return preview ? address : media
+            return media
         } catch {
             let issue = StreamIssue.inspection(error)
             throw StreamIssue(issue.message, profileLive: channel.profile, transient: issue.transient)

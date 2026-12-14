@@ -138,6 +138,12 @@ struct Root: View {
             }
             if value == .active { store.resumeForeground(); store.storage() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            store.updateResources(memoryWarning: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            store.updateResources()
+        }
         .onChange(of: cellular) { store.enforceNetwork() }
         .onChange(of: face) { unlocked = false }
         .task(id: monitorKey) { await monitor() }
@@ -206,7 +212,7 @@ struct Home: View {
     @State private var selected: Channel?
     @State private var editing: Channel?
     @State private var feedback: String?
-    @State private var issue: Channel?
+    @State private var issue: (channel: Channel, message: String)?
     @State private var deleting: Channel?
     @State private var archived = false
     @AppStorage("auto") private var automatic = true
@@ -272,7 +278,7 @@ struct Home: View {
                                 if archived { update(channel) { $0.saved = false };archived = false }
                                 else if channel.missingAddress { editing = channel }
                                 else if channel.direct || store.jobs[channel.id] != nil || store.status(channel.id) == .live { preview(channel) }
-                                else if store.status(channel.id).issue != nil { issue = channel }
+                                else if let reason = store.status(channel.id).issue { issue = (channel, reason) }
                                 else if store.status(channel.id) == .offline { feedback = automatic ? "开播后会自动录制" : "主播暂未开播" }
                                 else { feedback = store.permitted ? "正在确认直播状态" : "等待可用网络" }
                             })
@@ -298,11 +304,11 @@ struct Home: View {
                     .task(id: feedback) { do { try await Task.sleep(for: .seconds(1.6)); self.feedback = nil } catch {} }
             }
         }
-        .alert("检测提示", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } }), presenting: issue) { channel in
-            Button("重新检测") { store.retry(channel.id) }.disabled(!store.permitted)
-            Button("编辑") { editing = channel }
+        .alert("检测提示", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } }), presenting: issue) { detail in
+            Button("重新检测") { store.retry(detail.channel.id) }.disabled(!store.permitted)
+            Button("编辑") { editing = detail.channel }
             Button("取消", role: .cancel) {}
-        } message: { channel in Text(store.status(channel.id).issue ?? "请稍后重试") }
+        } message: { detail in Text(detail.message) }
         .alert("删除主播？已保存的录像不会删除。",isPresented:Binding(get:{deleting != nil},set:{if !$0 {deleting = nil}})) {
             Button("删除",role:.destructive) {
                 if let deleting, store.jobs[deleting.id] == nil { store.library.channels.removeAll { $0.id == deleting.id };store.resetStatus(deleting.id);store.save();editing = nil;selected = nil }

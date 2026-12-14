@@ -14,6 +14,17 @@ struct MediaSurface: UIViewRepresentable {
     }
 }
 
+enum PreviewFiles {
+    static func clean(olderThan cutoff: Date) throws {
+        let files = try FileManager.default.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: [.contentModificationDateKey])
+        for file in files where file.lastPathComponent.hasPrefix("suilu-preview-") && file.pathExtension == "mp4" {
+            if let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, date < cutoff {
+                try FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+}
+
 struct LiveView: View {
     @Environment(Recorder.self) private var store
     let channel: Channel
@@ -35,6 +46,18 @@ struct LiveView: View {
     @State private var vertical: CGFloat = 0
     @GestureState private var drag: CGSize = .zero
     private var job: Job? { store.jobs[channel.id] }
+    private struct PreviewKey: Equatable {
+        let permitted: Bool
+        let cellular: Bool
+        let pathRevision: Int
+        let retry: Int
+        let recording: Bool
+        let source: ObjectIdentifier?
+    }
+    private var previewKey: PreviewKey {
+        PreviewKey(permitted: store.permitted, cellular: cellular, pathRevision: store.pathRevision,
+                   retry: retry, recording: job != nil, source: job?.media.map(ObjectIdentifier.init))
+    }
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
@@ -52,6 +75,11 @@ struct LiveView: View {
                         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { visible.toggle() }
                     }
                 if mini {
+                    if !message.isEmpty {
+                        Text(message).font(.caption2.bold()).multilineTextAlignment(.center).lineLimit(2)
+                            .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.65), in: Capsule())
+                            .padding(.horizontal, 12).allowsHitTesting(false)
+                    }
                     VStack {
                         HStack { if let job { Text(job.seconds.clock).font(.caption2).padding(5).background(.black.opacity(0.6),in:Capsule()) };Spacer();Button("关闭小窗",systemImage:"xmark.circle.fill",action:close) }
                         Spacer();HStack {Spacer();Button("放大",systemImage:"arrow.up.left.and.arrow.down.right.circle.fill"){mini = false}}
@@ -69,7 +97,7 @@ struct LiveView: View {
             },including:mini ? .all : .subviews)
         }.background { if !mini {Color.black.ignoresSafeArea()} }
         .statusBarHidden(!mini && !visible && message.isEmpty)
-        .onChange(of: message) { if !message.isEmpty { visible = true; mini = false } }
+        .onChange(of: message) { if !message.isEmpty { visible = true } }
         .onChange(of: mini) { visible = true; rotate = false }
         .accessibilityAction(.escape) { close() }
         .onDisappear {player.pause();player.replaceCurrentItem(with:nil)}
@@ -77,7 +105,7 @@ struct LiveView: View {
         .onChange(of: job?.start, initial: true) { _, start in
             if let start { recordingStart = start }
         }
-        .task(id:"\(store.permitted)-\(cellular)-\(retry)") {await connect()}
+        .task(id: previewKey) { await connect() }
     }
     var controls: some View {
         VStack {
@@ -161,31 +189,34 @@ struct LiveView: View {
             if Task.isCancelled {return}
             message = attempt == 0 ? "正在连接直播…" : "正在断线重连 · 第 \(attempt) 次尝试"
             if attempt > 0 {do {try await Task.sleep(for:.seconds(1 << attempt))} catch {return}}
-            if channel.direct {
-                let finished = await previewDirect(retries: &retries)
+            if let job, job.media == nil { message = "正在等待录制连接…"; return }
+            if channel.direct || job?.media != nil {
+                let finished = await previewDirect(sharing: job?.media, retries: &retries)
                 guard !Task.isCancelled else { return }
                 if finished { return }
             } else {
                 do {
                     let quality = store.defaults.integer(forKey: "quality")
-                    let address = try await store.streamReader().inspect(channel, quality: quality, preview: true)
+                    let address = try await store.streamReader().inspect(channel, quality: quality)
                     try Task.checkCancellation()
                     guard let address else {message = "直播已结束";return}
                     let asset = AVURLAsset(url:address,options:[AVURLAssetAllowsCellularAccessKey:!wifiOnly])
                     guard try await asset.load(.isPlayable) else { throw StreamIssue("当前直播暂时无法播放") }
                     try Task.checkCancellation()
                     let item = AVPlayerItem(asset:asset)
-                    item.preferredForwardBufferDuration = 6
-                    if quality > 0 {
-                        item.preferredMaximumResolution = CGSize(width: CGFloat(quality) * 16 / 9, height: CGFloat(quality))
-                    }
+                    item.preferredForwardBufferDuration = retries.bufferDuration
+                    if player is AVQueuePlayer { player = AVPlayer() }
                     player.automaticallyWaitsToMinimizeStalling = true
+                    player.isMuted = muted
                     player.replaceCurrentItem(with:item);player.play();message = ""
                     var previous = item.currentTime().seconds
                     while !Task.isCancelled && item.status != .failed {
                         try await Task.sleep(for:.seconds(1))
                         let current = item.currentTime().seconds
                         if retries.observe(advancing: current.isFinite && current > previous) { break }
+                        if item.preferredForwardBufferDuration != retries.bufferDuration {
+                            item.preferredForwardBufferDuration = retries.bufferDuration
+                        }
                         previous = current
                     }
                 } catch {
@@ -199,12 +230,13 @@ struct LiveView: View {
         } while retries.retry()
         message = "无法连接直播"
     }
-    private func previewDirect(retries: inout PreviewRetry) async -> Bool {
-        guard let bridge = Bridge() else { message = "预览无法启动"; return true }
+    private func previewDirect(sharing recording: Bridge?, retries: inout PreviewRetry) async -> Bool {
+        guard let bridge = Bridge(sharing: recording) else { message = "预览无法启动"; return recording == nil }
         let queue = AVQueuePlayer()
         queue.isMuted = muted
         queue.actionAtItemEnd = .advance
         player = queue
+        var buffer = DirectPreviewBuffer()
         var pending: [(item: AVPlayerItem, file: URL)] = []
         defer {
             queue.pause()
@@ -216,10 +248,25 @@ struct LiveView: View {
             store.storage(shared: true)
             guard store.available > store.spaceReserve else { message = "预览空间不足"; return true }
             let file = URL.temporaryDirectory.appending(path: "suilu-preview-" + UUID().uuidString + ".mp4")
+            var previousItem = queue.currentItem
+            var previousTime = queue.currentTime().seconds
             let code = await withTaskCancellationHandler {
                 await bridge.run(channel.url, file, 12_000_000, 25, preview: true)
             } onCancel: { capture_stop(bridge.pointer) }
-            guard !Task.isCancelled, store.permitted, code >= 0, capture_seconds(bridge.pointer) > 0 else {
+            let seconds = capture_seconds(bridge.pointer)
+            if code == Int32(CAPTURE_PREVIEW_RESYNC), !Task.isCancelled, store.permitted {
+                try? FileManager.default.removeItem(at: file)
+                let current = queue.timeControlStatus == .playing ? queue.currentItem : nil
+                if current == nil { queue.pause() }
+                for item in queue.items() where item !== current { queue.remove(item) }
+                for part in pending where part.item !== current {
+                    try? FileManager.default.removeItem(at: part.file)
+                }
+                pending.removeAll { $0.item !== current }
+                if queue.currentItem == nil { message = "正在缓冲直播…" }
+                continue
+            }
+            guard !Task.isCancelled, store.permitted, code == 1 || code == 2, seconds > 0 else {
                 try? FileManager.default.removeItem(at: file)
                 if !Task.isCancelled { message = "预览失败，请检查授权及网络" }
                 return PreviewRetry.isTerminalFailure(code)
@@ -229,29 +276,40 @@ struct LiveView: View {
                 try? FileManager.default.removeItem(at: file)
                 return false
             }
+            let wasPlaying = buffer.playing
             if queue.currentItem == nil { queue.pause() }
             queue.insert(item, after: nil)
             pending.append((item, file))
-            if queue.items().count >= 2 || code != 1 {
+            buffer.enqueue(seconds: seconds, count: queue.items().count, ended: code == 2)
+            if buffer.playing {
                 if queue.rate == 0 { queue.play() }
-                _ = retries.observe(advancing: queue.timeControlStatus == .playing)
                 message = ""
             } else {
-                _ = retries.observe(advancing: false)
                 message = "正在缓冲直播…"
             }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(code == 1 ? 30 : 90))
-            while queue.items().count >= (code == 1 ? 3 : 1) {
-                guard !Task.isCancelled, store.permitted, queue.status != .failed,
-                      queue.currentItem?.status != .failed, ContinuousClock.now < deadline else { return false }
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { return true }
+            let threshold = code == 1 ? DirectPreviewBuffer.queueLimit : 1
+            if wasPlaying || queue.items().count >= threshold {
+                repeat {
+                    guard !Task.isCancelled, store.permitted, queue.status != .failed,
+                          queue.currentItem?.status != .failed else { return false }
+                    let current = queue.currentTime().seconds
+                    let advanced = queue.currentItem !== previousItem || current > previousTime
+                    if retries.observe(advancing: advanced) { return false }
+                    guard queue.items().count >= threshold else { break }
+                    previousItem = queue.currentItem
+                    previousTime = current
+                    do { try await Task.sleep(for: .milliseconds(150)) } catch { return true }
+                } while true
             }
             let items = queue.items()
             while let first = pending.first, !items.contains(where: { $0 === first.item }) {
                 try? FileManager.default.removeItem(at: first.file)
                 pending.removeFirst()
             }
-            if code != 1 { message = "直播已结束"; return true }
+            if code == 2 {
+                if recording != nil { return false }
+                message = "直播已结束"; return true
+            }
         }
         return false
     }
@@ -438,7 +496,7 @@ struct Gallery: View {
     }
 }
 
-@MainActor private enum CoverImages {
+@MainActor enum CoverImages {
     static let cache: NSCache<NSUUID, CGImage> = {
         let cache = NSCache<NSUUID, CGImage>()
         cache.totalCostLimit = 16 * 1024 * 1024
@@ -446,12 +504,12 @@ struct Gallery: View {
         return cache
     }()
 
-    static func load(_ clip: Clip) async -> CGImage? {
+    static func load(_ clip: Clip, pixels: CGFloat) async -> CGImage? {
         let key = clip.id as NSUUID
         if let cached = cache.object(forKey: key) { return cached }
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: clip.url))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 600, height: 600)
+        generator.maximumSize = CGSize(width: pixels, height: pixels)
         let target = CMTime(seconds: min(2, max(0, clip.seconds * 0.15)), preferredTimescale: 600)
         for time in [target, .zero] {
             guard !Task.isCancelled else { return nil }
@@ -466,6 +524,9 @@ struct Gallery: View {
 }
 
 struct Thumbnail: View {
+    @Environment(Recorder.self) private var store
+    @Environment(\.displayScale) private var scale
+    @State private var pixels = 0
     let clip: Clip
     @State private var image: CGImage?
     var body: some View {
@@ -480,9 +541,13 @@ struct Thumbnail: View {
                 .clipShape(RoundedRectangle(cornerRadius: 20))
             Text(clip.name).bold().lineLimit(1)
             Text("\(clip.date.formatted(date: .numeric, time: .shortened)) · \(sizeText(clip.bytes))").font(.caption2).foregroundStyle(.secondary)
-        }.task(id: clip.id) {
+        }.onGeometryChange(for: Int.self) { proxy in
+            min(600, max(1, Int((proxy.size.width * scale).rounded(.up))))
+        } action: { pixels = $0 }
+        .task(id: "\(clip.id)-\(pixels)-\(store.conserveResources)") {
             image = nil
-            let cover = await CoverImages.load(clip)
+            guard pixels > 0, !store.conserveResources else { return }
+            let cover = await CoverImages.load(clip, pixels: CGFloat(pixels))
             if !Task.isCancelled { image = cover }
         }
     }
@@ -648,10 +713,7 @@ struct SettingsView: View {
             }
         Button("清理缓存") {
             do {
-                let files = try FileManager.default.contentsOfDirectory(at:URL.temporaryDirectory,includingPropertiesForKeys:[.contentModificationDateKey])
-                for file in files where file.lastPathComponent.hasPrefix("suilu-preview-") && file.pathExtension == "mp4" {
-                    if let date = try file.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate, date.timeIntervalSinceNow < -3600 {try FileManager.default.removeItem(at:file)}
-                }
+                try PreviewFiles.clean(olderThan: Date().addingTimeInterval(-3600))
                 store.storage();store.warning = "已清理一小时前的预览缓存，不影响录像"
             } catch {store.warning = "部分缓存无法清理"}
         }.panel()

@@ -1,6 +1,8 @@
 #include <stdint.h>
 typedef struct Capture Capture;
+enum { CAPTURE_PREVIEW_RESYNC = -4 };
 Capture *capture_create(void);
+Capture *capture_preview(Capture *recording);
 void capture_stop(Capture *capture);
 void capture_destroy(Capture *capture);
 int capture_run(Capture *capture, const char *source, const char *path, int64_t limit, double duration, int preview);

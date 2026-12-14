@@ -54,7 +54,17 @@ enum ChannelStatus: Equatable {
         case .offline: return "未开播"
         case .live: return "直播中"
         case .liveUnavailable: return "直播中 · 暂不可录"
-        case .failed: return "检测失败"
+        case .failed(let reason):
+            if reason.contains("拒绝访问") { return "访问被拒" }
+            if reason.contains("不是公开") { return "非公开直播" }
+            if reason.contains("超时") { return "连接超时" }
+            if reason.contains("频率") { return "请求过频" }
+            if reason.contains("找不到") { return "来源不存在" }
+            if reason.contains("授权地址") { return "请更新地址" }
+            if reason.contains("网络") || reason.contains("连接") { return "网络异常" }
+            if reason.contains("主页") { return "状态不明" }
+            if reason.contains("加密") { return "媒体受限" }
+            return "来源异常"
         }
     }
 }
@@ -64,6 +74,13 @@ struct ProfileSnapshot {
     let state: State
     let playlist: String?
     let streamName: String?
+
+    static func request(for url: URL) -> URLRequest {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.setValue("ShiZhen/0.1 (iOS; public profile status)", forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/json;q=0.9", forHTTPHeaderField: "Accept")
+        return request
+    }
 
     init?(page: String) {
         guard let fields = Self.targetFields(page) else { return nil }
@@ -134,7 +151,47 @@ struct ProfileSnapshot {
     }
 }
 
+struct HLSVariant {
+    let height: Int
+    let bandwidth: Int
+    let url: URL
+
+    init(info: String, url: URL) {
+        let fields = info.dropFirst("#EXT-X-STREAM-INF:".count).split(separator: ",")
+        let resolution = fields.first { $0.hasPrefix("RESOLUTION=") }
+        height = Int(resolution?.split(separator: "x").last ?? "0") ?? 0
+        bandwidth = Int(fields.first { $0.hasPrefix("BANDWIDTH=") }?.dropFirst("BANDWIDTH=".count) ?? "0") ?? 0
+        self.url = url
+    }
+
+    static func select(_ variants: [Self], quality: Int = 0) -> Self? {
+        let known = variants.filter { $0.height > 0 }
+        let candidates = known.isEmpty ? variants : known
+        let ceiling = quality > 0 ? max(quality, candidates.map(\.height).min() ?? 0) : Int.max
+        return candidates.filter { $0.height <= ceiling }.max {
+            ($0.height, $0.bandwidth) < ($1.height, $1.bandwidth)
+        }
+    }
+}
+
+struct DirectPreviewBuffer {
+    static let queueLimit = 4
+    private var seconds = 0.0
+    private(set) var playing = false
+
+    mutating func enqueue(seconds duration: Double, count: Int, ended: Bool) {
+        if count == 1 {
+            playing = false
+            seconds = 0
+        }
+        guard !playing else { return }
+        seconds += duration
+        playing = ended || count >= 3 || (count >= 2 && seconds >= 5.5)
+    }
+}
+
 struct PreviewRetry {
+    private(set) var bufferDuration = 6.0
     var canRetry: Bool { attempt < 3 }
 
     static func isTerminalFailure(_ code: Int32) -> Bool {
@@ -149,11 +206,12 @@ struct PreviewRetry {
         if advancing {
             stalledSince = nil
             if playingSince == nil { playingSince = now }
-            if let playingSince, now - playingSince >= .seconds(30) { attempt = 0 }
+            if let playingSince, now - playingSince >= .seconds(30) { attempt = 0; bufferDuration = 6 }
             return false
         }
         playingSince = nil
         if stalledSince == nil { stalledSince = now }
+        if now - (stalledSince ?? now) >= .seconds(2) { bufferDuration = 12 }
         return now - (stalledSince ?? now) >= .seconds(12)
     }
 
@@ -195,6 +253,23 @@ struct WriteStability {
         last = now
         if first == nil { first = now }
         return now - (first ?? now) >= .seconds(30)
+    }
+}
+
+struct InspectionBackoff {
+    private var failures: [UUID: (count: Int, until: ContinuousClock.Instant)] = [:]
+
+    mutating func failed(_ id: UUID, transient: Bool, now: ContinuousClock.Instant = .now) {
+        let count = min(5, (failures[id]?.count ?? 0) + 1)
+        let delay = min(300, (transient ? 15 : 60) << (count - 1))
+        failures[id] = (count, now.advanced(by: .seconds(delay)))
+    }
+
+    mutating func clear(_ id: UUID) { failures[id] = nil }
+
+    func ready(_ id: UUID, now: ContinuousClock.Instant = .now) -> Bool {
+        guard let entry = failures[id] else { return true }
+        return now >= entry.until
     }
 }
 

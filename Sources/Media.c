@@ -5,6 +5,16 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
+#define PREVIEW_PACKETS 1024
+typedef struct {
+    Capture *recording;
+    AVFormatContext *format;
+    AVPacket *packets[PREVIEW_PACKETS];
+    atomic_uint read, written;
+    atomic_int bytes, closed, overrun;
+    int waitForKeyframe;
+} PreviewFeed;
+
 struct Capture {
     atomic_int cancelled;
     atomic_llong bytes, elapsed;
@@ -13,10 +23,81 @@ struct Capture {
     AVPacket *next;
     AVPacket *ahead[32];
     unsigned head, count;
+    atomic_int changingFeed;
+    PreviewFeed *subscriber, *feed;
 };
 Capture *capture_create(void) { return calloc(1, sizeof(Capture)); }
+static void lock_feed(Capture *recording) {
+    while (atomic_exchange(&recording->changingFeed, 1)) av_usleep(1000);
+}
+Capture *capture_preview(Capture *recording) {
+    if (!recording || recording->feed) return NULL;
+    Capture *preview = capture_create();
+    if (!preview) return NULL;
+    PreviewFeed *feed = calloc(1, sizeof(PreviewFeed));
+    if (!feed) { free(preview); return NULL; }
+    feed->recording = recording;
+    lock_feed(recording);
+    if (recording->subscriber) {
+        atomic_store(&recording->changingFeed, 0);
+        free(feed); free(preview); return NULL;
+    }
+    recording->subscriber = preview->feed = feed;
+    atomic_store(&recording->changingFeed, 0);
+    return preview;
+}
+
+static void publish(Capture *recording, AVFormatContext *input, int video, int audio, AVPacket *packet) {
+    if (atomic_exchange(&recording->changingFeed, 1)) return;
+    PreviewFeed *feed = recording->subscriber;
+    if (!feed || atomic_load(&feed->closed)) goto done;
+    if (!packet) goto close_feed;
+    if (atomic_load(&feed->overrun)) goto done;
+    if ((!feed->format || feed->waitForKeyframe) &&
+        (packet->stream_index != video || !(packet->flags & AV_PKT_FLAG_KEY))) goto done;
+    unsigned written = atomic_load(&feed->written);
+    if (written - atomic_load(&feed->read) >= PREVIEW_PACKETS ||
+        packet->size > 8 * 1024 * 1024 - atomic_load(&feed->bytes)) {
+        feed->waitForKeyframe = 1;
+        atomic_store(&feed->overrun, 1);
+        goto done;
+    }
+    feed->waitForKeyframe = 0;
+    if (!feed->format) {
+        feed->format = avformat_alloc_context();
+        if (!feed->format) goto close_feed;
+        for (int index = 0; index < 2; index++) {
+            AVStream *source = input->streams[index ? audio : video];
+            AVStream *dest = avformat_new_stream(feed->format, NULL);
+            if (!dest || avcodec_parameters_copy(dest->codecpar, source->codecpar) < 0) goto close_feed;
+            dest->time_base = source->time_base;
+        }
+    }
+    AVPacket *copy = av_packet_clone(packet);
+    if (!copy) goto close_feed;
+    copy->stream_index = packet->stream_index == video ? 0 : 1;
+    feed->packets[written % PREVIEW_PACKETS] = copy;
+    atomic_fetch_add(&feed->bytes, copy->size);
+    atomic_store(&feed->written, written + 1);
+    goto done;
+close_feed:
+    atomic_store(&feed->closed, 1);
+done:
+    atomic_store(&recording->changingFeed, 0);
+}
+
 void capture_stop(Capture *capture) { atomic_store(&capture->cancelled, 1); }
 void capture_destroy(Capture *capture) {
+    if (capture->feed) {
+        PreviewFeed *feed = capture->feed;
+        lock_feed(feed->recording);
+        feed->recording->subscriber = NULL;
+        atomic_store(&feed->recording->changingFeed, 0);
+        for (unsigned index = 0; index < PREVIEW_PACKETS; index++) av_packet_free(&feed->packets[index]);
+        avformat_free_context(feed->format);
+        free(feed);
+        capture->input = NULL;
+    }
     for (unsigned index = 0; index < 32; index++) av_packet_free(&capture->ahead[index]);
     av_packet_free(&capture->next);
     avformat_close_input(&capture->input);
@@ -35,13 +116,41 @@ static int input_error(int status) {
     return status == AVERROR_HTTP_UNAUTHORIZED || status == AVERROR_HTTP_FORBIDDEN ? -3 : -1;
 }
 
+static int read_feed(Capture *capture, AVPacket *packet) {
+    PreviewFeed *feed = capture->feed;
+    unsigned read = atomic_load(&feed->read);
+    while (read == atomic_load(&feed->written)) {
+        if (atomic_load(&feed->overrun)) return AVERROR_EXIT;
+        if (atomic_load(&feed->closed) && read == atomic_load(&feed->written)) return AVERROR_EOF;
+        if (interrupted(capture)) return AVERROR_EXIT;
+        av_usleep(10000);
+    }
+    AVPacket **next = &feed->packets[read % PREVIEW_PACKETS];
+    av_packet_move_ref(packet, *next);
+    av_packet_free(next);
+    atomic_fetch_sub(&feed->bytes, packet->size);
+    atomic_store(&feed->read, read + 1);
+    return 0;
+}
+
+static void resync_preview(Capture *capture) {
+    PreviewFeed *feed = capture->feed;
+    for (unsigned index = 0; index < PREVIEW_PACKETS; index++) av_packet_free(&feed->packets[index]);
+    for (unsigned index = 0; index < 32; index++) av_packet_free(&capture->ahead[index]);
+    av_packet_free(&capture->next);
+    capture->head = capture->count = 0;
+    atomic_store(&feed->read, atomic_load(&feed->written));
+    atomic_store(&feed->bytes, 0);
+    atomic_store(&feed->overrun, 0);
+}
+
 int capture_run(Capture *capture, const char *source, const char *path, int64_t limit, double duration, int preview) {
     AVFormatContext *input = capture->input, *output = NULL;
     AVPacket *packet = capture->next ? capture->next : av_packet_alloc();
     int buffered = capture->next != NULL;
     capture->next = NULL;
     capture->input = NULL;
-    if (!input) input = avformat_alloc_context();
+    if (!input && !capture->feed) input = avformat_alloc_context();
     atomic_store(&capture->elapsed, 0);
     atomic_store(&capture->bytes, 0);
     AVDictionary *options = NULL;
@@ -51,9 +160,16 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     int64_t payload_bytes = 0;
     int64_t split_at = AV_NOPTS_VALUE, queued_bytes = 0;
     capture->payload = 0;
-    if (!input || !packet || atomic_load(&capture->cancelled)) goto cleanup;
+    if (!packet || atomic_load(&capture->cancelled)) goto cleanup;
+    if (capture->feed && atomic_load(&capture->feed->overrun)) goto cleanup;
     capture->activity = av_gettime_relative();
     capture->deadline = capture->activity + (int64_t)(duration * 1000000);
+    if (capture->feed && !buffered) {
+        if (read_feed(capture, packet) < 0) goto cleanup;
+        input = capture->feed->format;
+        buffered = 1;
+    }
+    if (!input) goto cleanup;
     input->interrupt_callback = (AVIOInterruptCB){interrupted, capture};
     if (!buffered) {
         input->flags |= AVFMT_FLAG_DISCARD_CORRUPT;
@@ -66,8 +182,8 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         if (status < 0) { result = input_error(status); goto cleanup; }
         av_dict_free(&options);
     }
-    video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-    audio = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, NULL, 0);
+    video = capture->feed ? 0 : av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    audio = capture->feed ? 1 : av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, NULL, 0);
     if (video < 0 || audio < 0 || avformat_alloc_output_context2(&output, NULL, "mp4", path) < 0) goto cleanup;
     output->max_interleave_delta = 2000000;
     for (int index = 0; index < 2; index++) {
@@ -94,13 +210,13 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
                 capture->head = (capture->head + 1) % 32;
                 capture->count--;
             } else {
-                status = av_read_frame(input, packet);
+                status = capture->feed ? read_feed(capture, packet) : av_read_frame(input, packet);
                 if (status >= 0) capture->payload += packet->size;
             }
         }
         buffered = 0;
         if (interrupted(capture)) {
-            result = (atomic_load(&capture->cancelled) || av_gettime_relative() >= capture->deadline) ? 0 : -1;
+            result = (atomic_load(&capture->cancelled) || (!preview && av_gettime_relative() >= capture->deadline)) ? 0 : -1;
             break;
         }
         if (status < 0) {
@@ -164,6 +280,7 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
             break;
         }
         int64_t shift = av_rescale_q(origin, AV_TIME_BASE_Q, base);
+        if (!preview) publish(capture, input, video, audio, packet);
         packet->dts -= shift;
         if (packet->pts != AV_NOPTS_VALUE) packet->pts -= shift;
         packet->stream_index = track == video ? 0 : 1;
@@ -183,14 +300,19 @@ cleanup:
     av_bsf_free(&aac);
     if (ready && av_write_trailer(output) < 0) result = -2;
     if (output && output->pb && avio_closep(&output->pb) < 0) result = -2;
+    if (!preview && result != 1) publish(capture, NULL, -1, -1, NULL);
     if (output) avformat_free_context(output);
+    if (capture->feed && atomic_load(&capture->feed->overrun) && result != -2 && !atomic_load(&capture->cancelled)) {
+        resync_preview(capture);
+        result = CAPTURE_PREVIEW_RESYNC;
+    }
     if (result == 1) {
         capture->input = input;
         if (capture->next) av_packet_free(&packet);
         else capture->next = packet;
         return result;
     }
-    avformat_close_input(&input);
+    if (!capture->feed) avformat_close_input(&input);
     av_packet_free(&packet);
     av_dict_free(&options);
     return result;

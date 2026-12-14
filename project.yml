@@ -21,7 +21,7 @@ targets:
         LIBRARY_SEARCH_PATHS: '$(SRCROOT)/vendor/lib'
         OTHER_LDFLAGS: '-lavformat -lavcodec -lavutil -lz -lbz2 -liconv -framework Security -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework AudioToolbox -framework VideoToolbox'
         MARKETING_VERSION: '0.1'
-        CURRENT_PROJECT_VERSION: '1'
+        CURRENT_PROJECT_VERSION: '7'
     info:
       path: Info.plist
       properties:
@@ -45,7 +45,7 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
         MARKETING_VERSION: '0.1'
-        CURRENT_PROJECT_VERSION: '1'
+        CURRENT_PROJECT_VERSION: '7'
     info:
       path: ClockWidget/Info.plist
       properties:

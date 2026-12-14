@@ -34,6 +34,8 @@ def native_library(folder):
 def load_library(target):
     lib = ct.CDLL(str(target.resolve()))
     lib.capture_create.restype = ct.c_void_p
+    lib.capture_preview.argtypes = [ct.c_void_p]
+    lib.capture_preview.restype = ct.c_void_p
     lib.capture_destroy.argtypes = [ct.c_void_p]
     lib.capture_destroy.restype = None
     lib.capture_stop.argtypes = [ct.c_void_p]
@@ -154,6 +156,163 @@ def check_stop(folder, lib):
         finally:
             lib.capture_destroy(capture)
     print('Manual stop: playable partial file', verify(path, True), flush=True)
+
+
+def check_preview_timeout(folder, lib):
+    sample = fixture('flv')
+    capture = lib.capture_create()
+    assert capture
+    try:
+        with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(1) as pool:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            server.settimeout(6)
+            address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+            def next_part(index):
+                return pool.submit(lib.capture_run, capture, address, bytes(folder / f'timeout-{index}.mp4'), 12_000_000, 1.5, 1)
+            worker = next_part(0)
+            peer, _ = server.accept()
+            with peer:
+                peer.settimeout(6)
+                peer.sendall(sample)
+                for index in range(1, 4):
+                    assert worker.result(timeout=6) == 1
+                    worker = next_part(index)
+                code = worker.result(timeout=6)
+                assert code == -1 and lib.capture_seconds(capture) > 0, ('preview timeout', code)
+        print('Open connection without frames: retry, not EOF', flush=True)
+    finally:
+        lib.capture_destroy(capture)
+
+
+def check_slow_preview(folder, lib, already_playing=False, cancel=False):
+    sample = command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=192x108:rate=30',
+                     '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '24', '-c:v', 'libx264',
+                     '-threads', '1', '-bf', '0', '-g', '60', '-sc_threshold', '0', '-c:a', 'aac', '-f', 'flv', '-')
+    def offset_at(milliseconds):
+        offset = 13
+        while int.from_bytes(sample[offset+4:offset+7], 'big') < milliseconds:
+            offset += 15 + int.from_bytes(sample[offset+1:offset+4], 'big')
+        return offset
+    offset = offset_at(19_500)
+    recording = lib.capture_create()
+    preview = lib.capture_preview(recording)
+    assert recording and preview
+    output = folder / 'slow-preview-record.mp4'
+    try:
+        with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(2) as pool:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            server.settimeout(8)
+            address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+            worker = pool.submit(lib.capture_run, recording, address, bytes(output), 1_000_000_000, 12, 0)
+            peer, _ = server.accept()
+            with peer:
+                peer.settimeout(8)
+                start = 0
+                if already_playing:
+                    start = offset_at(6_500)
+                    peer.sendall(sample[:start])
+                    first = folder / 'before-overrun.mp4'
+                    assert lib.capture_run(preview, b'', bytes(first), 12_000_000, 3, 1) == 1
+                    assert verify(first, False, segmented=True)[0] == 60
+                peer.sendall(sample[start:offset])
+                deadline = time.monotonic() + 5
+                while lib.capture_seconds(recording) < 18.5 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert lib.capture_seconds(recording) >= 18.5
+                resumed = folder / 'resumed.mp4'
+                code = lib.capture_run(preview, b'', bytes(resumed), 12_000_000, 3, 1)
+                assert code == -4, ('full queue should request resync', code)
+                if cancel:
+                    waiting = pool.submit(lib.capture_run, preview, b'', bytes(resumed), 12_000_000, 3, 1)
+                    time.sleep(0.1)
+                    assert waiting.running()
+                    lib.capture_stop(preview)
+                    assert waiting.result(timeout=1) == -1
+                    lib.capture_destroy(preview)
+                    preview = None
+                peer.sendall(sample[offset:])
+            assert worker.result(timeout=14) == 2
+        assert verify(output, False, segmented=True)[0] == 720
+        if cancel:
+            print('Preview cancelled during resync: all 720 frames recorded', flush=True)
+            return
+        assert lib.capture_run(preview, b'', bytes(resumed), 12_000_000, 3, 1) == 1
+        assert verify(resumed, False, segmented=True)[0] == 60
+        def video_hashes(path):
+            data = command('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets',
+                           '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(path))
+            return [packet['data_hash'] for packet in json.loads(data)['packets']]
+        assert video_hashes(resumed) == video_hashes(output)[600:660]
+        print('Overflow during', 'playback' if already_playing else 'startup',
+              ': 720 frames recorded; preview resumed at 20s keyframe', flush=True)
+    finally:
+        if preview:
+            lib.capture_destroy(preview)
+        lib.capture_destroy(recording)
+
+
+def check_shared(folder, lib, kind, detach=False, split=False):
+    sample = fixture(kind)
+    recording = lib.capture_create()
+    preview = lib.capture_preview(recording)
+    assert recording and preview and not lib.capture_preview(recording)
+    outputs = []
+    parts = []
+    def record_parts(address):
+        for index in range(6):
+            output = folder / f'shared-record-{index}.mp4'
+            outputs.append(output)
+            result = lib.capture_run(recording, address, bytes(output), 1024 if split else 1_000_000_000, 15, 0)
+            if result != 1:
+                return result
+        raise AssertionError('recording failed to finish')
+
+    try:
+        with socket.socket() as server, concurrent.futures.ThreadPoolExecutor(2) as pool:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            server.settimeout(8)
+            address = f'tcp://127.0.0.1:{server.getsockname()[1]}'.encode()
+            worker = pool.submit(record_parts, address)
+            peer, _ = server.accept()
+            with peer:
+                peer.settimeout(8)
+                if detach:
+                    peer.sendall(sample[:len(sample)//3])
+                    lib.capture_stop(preview)
+                    lib.capture_destroy(preview)
+                    preview = None
+                    peer.sendall(sample[len(sample)//3:])
+                else:
+                    first = pool.submit(lib.capture_run, preview, b'', bytes(folder / 'shared-0.mp4'), 12_000_000, 10, 1)
+                    peer.sendall(sample)
+            if preview:
+                for index in range(6):
+                    part = folder / f'shared-{index}.mp4'
+                    code = first.result(timeout=12) if index == 0 else lib.capture_run(preview, b'', bytes(part), 12_000_000, 10, 1)
+                    assert code in (1, 2), (kind, index, code)
+                    parts.append(part)
+                    if code == 2:
+                        break
+            assert worker.result(timeout=18) == 2
+        assert len(outputs) == (4 if split else 1)
+        assert sum(verify(output, False, segmented=split)[0] for output in outputs) == 120
+        if not detach:
+            assert [verify(part, False, segmented=True)[0] for part in parts] == [30] * 4
+            def hashes(path, track):
+                data = command('ffprobe', '-v', 'error', '-select_streams', track, '-show_packets',
+                               '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'json', str(path))
+                return [packet['data_hash'] for packet in json.loads(data)['packets']]
+            for track in ('v:0', 'a:0'):
+                expected = [digest for output in outputs for digest in hashes(output, track)]
+                assert expected == [digest for part in parts for digest in hashes(part, track)]
+        print('Shared input:', kind, len(outputs), 'recording parts,', 'detached' if detach else 'video + audio match', flush=True)
+    finally:
+        if preview:
+            lib.capture_destroy(preview)
+        lib.capture_destroy(recording)
 
 
 def check_segments(folder, lib, kind, preview=False, aligned=False):
@@ -289,6 +448,14 @@ if __name__ == '__main__':
         print('FFmpeg CLI baseline' if options.cli else 'Media.c native')
         if engine is not None:
             check_failures(root, engine)
+            check_preview_timeout(root, engine)
+            check_slow_preview(root, engine)
+            check_slow_preview(root, engine, already_playing=True)
+            check_slow_preview(root, engine, already_playing=True, cancel=True)
+            for container in ('flv', 'mpegts'):
+                check_shared(root, engine, container)
+                check_shared(root, engine, container, detach=True)
+                check_shared(root, engine, container, split=True)
         check_stop(root, engine)
         for concurrency in (1, 3, 5):
             run(root, engine, concurrency)

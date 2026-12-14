@@ -59,9 +59,9 @@ struct Poster: View {
                     .background(.regularMaterial, in: Capsule()).padding(6)
             }
         }.clipShape(RoundedRectangle(cornerRadius:18))
-        .task(id:"\(clip?.id.uuidString ?? "")-\(live)") {
+        .task(id:"\(clip?.id.uuidString ?? "")-\(live)-\(store.conserveResources)") {
             image = nil
-            guard let clip, live || job != nil else { return }
+            guard !store.conserveResources, let clip, live || job != nil else { return }
             repeat {
                 let generator = AVAssetImageGenerator(asset:AVURLAsset(url:clip.url))
                 generator.maximumSize = CGSize(width:400,height:400)
