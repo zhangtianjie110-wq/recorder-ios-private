@@ -1,9 +1,15 @@
 import SwiftUI
+import UIKit
 import LocalAuthentication
 import UserNotifications
 
 extension Color {
     static let ocean = Color(red: 30/255, green: 64/255, blue: 175/255)
+    static let oceanInk = Color(uiColor: UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 133/255, green: 183/255, blue: 1, alpha: 1)
+            : UIColor(Color.ocean)
+    })
 }
 extension View {
     func panel(_ radius: CGFloat = 22) -> some View {
@@ -57,11 +63,12 @@ struct Root: View {
         TabView(selection: $tab) {
             Tab("首页", systemImage: "house", value: 0) {
                 Home(showNotices: $showNotices, adding: $adding) { live = $0; mini = false }
+                    .tint(.ocean)
             }
-            Tab("图库", systemImage: "photo", value: 1) { Gallery(playing: $playing) { tab = 0; adding = true } }
-            Tab("设置", systemImage: "gearshape", value: 2) { SettingsView(section: $section) }
+            Tab("图库", systemImage: "photo", value: 1) { Gallery(playing: $playing) { tab = 0; adding = true }.tint(.ocean) }
+            Tab("设置", systemImage: "gearshape", value: 2) { SettingsView(section: $section).tint(.ocean) }
         }
-        .tint(.ocean)
+        .tint(.oceanInk)
         .overlay {
             if let live {
                 LiveView(channel: live, mini: $mini, close: { self.live = nil }, play: { playing = $0; self.live = nil }).id(live.id)
@@ -158,7 +165,7 @@ struct EmptyState<Actions: View>: View {
                 VStack(spacing: 12) {
                     Image(systemName: icon)
                         .font(.system(size: 42, weight: .medium))
-                        .foregroundStyle(Color.ocean)
+                        .foregroundStyle(Color.oceanInk)
                         .frame(width: 72, height: 72).panel(34)
                         .accessibilityHidden(true).padding(.bottom, 6)
                     Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
@@ -215,7 +222,7 @@ struct Home: View {
                         let count = store.library.notices.filter(\.unread).count
                         if count > 0 { Text("\(count)").font(.caption2.bold()).padding(4).foregroundStyle(.white).background(.red,in: Circle()) }
                     }
-                }.accessibilityLabel("通知")
+                }.tint(.oceanInk).accessibilityLabel("通知")
             }
             if !store.permitted { Label(store.connected ? "等待 Wi-Fi 连接" : "网络已断开，恢复后自动重连", systemImage:"wifi.slash").font(.footnote).foregroundStyle(.orange).frame(maxWidth:.infinity).padding(10).background(.orange.opacity(0.1),in: Capsule()) }
             HStack {
@@ -239,7 +246,7 @@ struct Home: View {
                         ForEach(visible) { channel in
                             VStack(alignment:.leading,spacing:6) {
                                 Poster(channel:channel).aspectRatio(0.73,contentMode:.fit)
-                                HStack(spacing:3) { if channel.pinned == true { Image(systemName:"pin.fill").foregroundStyle(Color.ocean) }; Text(channel.name).lineLimit(1) }.font(.caption.bold())
+                                HStack(spacing:3) { if channel.pinned == true { Image(systemName:"pin.fill").foregroundStyle(Color.oceanInk) }; Text(channel.name).lineLimit(1) }.font(.caption.bold())
                             }.opacity(store.permitted ? 1 : 0.5).contentShape(Rectangle())
                             .onLongPressGesture { UIImpactFeedbackGenerator(style:.light).impactOccurred();selected = channel }
                             .onTapGesture {
