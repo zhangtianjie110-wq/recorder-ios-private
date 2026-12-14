@@ -26,6 +26,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: 时针
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
         NSSupportsLiveActivities: true
         NSFaceIDUsageDescription: 解锁私人录像与主播列表
         NSPhotoLibraryAddUsageDescription: 将选定的录像保存至照片
@@ -50,5 +51,6 @@ targets:
       path: ClockWidget/Info.plist
       properties:
         CFBundleDisplayName: 时针
+        CFBundleVersion: '$(CURRENT_PROJECT_VERSION)'
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
