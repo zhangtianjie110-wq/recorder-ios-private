@@ -9,7 +9,7 @@ name: Recorder unsigned test IPA
 permissions: {}
 jobs:
   package:
-    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    if: github.ref == 'refs/heads/main'
     runs-on: ${{ inputs.use_intel && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 30
     permissions:
