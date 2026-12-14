@@ -2,6 +2,7 @@
 import argparse
 import concurrent.futures
 import ctypes as ct
+import difflib
 import json
 from pathlib import Path
 import socket
@@ -24,7 +25,7 @@ def fixture(container):
 def native_library(folder):
     target = folder / 'capture.so'
     source = Path(__file__).parent / 'Sources' / 'Media.c'
-    command('cc', '-std=c11', '-shared', '-fPIC', str(source), '-lavformat', '-lavcodec',
+    command('cc', '-std=c11', '-DTRACE_SPLITS', '-shared', '-fPIC', str(source), '-lavformat', '-lavcodec',
             '-lavutil', '-o', str(target))
     lib = ct.CDLL(str(target))
     lib.capture_create.restype = ct.c_void_p
@@ -185,6 +186,8 @@ def check_segments(folder, lib, kind):
         print('Ordered video frame hashes match:', len(actual), counts)
         audio = [digest for part in parts for digest in audio_hashes(part)]
         if not audio or not expected_audio or audio not in (expected_audio, expected_audio[1:]):
+            print('AAC differences:', [op for op in difflib.SequenceMatcher(None, expected_audio, audio, autojunk=False).get_opcodes() if op[0] != 'equal'][:12])
+            print('AAC packets per part:', [len(audio_hashes(part)) for part in parts])
             raise AssertionError(('audio discontinuity', len(expected_audio), len(audio)))
         print('Ordered AAC packet hashes match:', len(audio), 'leading packets skipped:', len(expected_audio) - len(audio))
     finally:
