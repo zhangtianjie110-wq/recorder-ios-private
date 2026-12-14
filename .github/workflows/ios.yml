@@ -1,0 +1,27 @@
+name: Recorder iOS validation
+"on":
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build mode
+        type: choice
+        default: check
+        options: [check, ipa]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash build.sh "$MODE"
+        env:
+          MODE: ${{ inputs.mode }}
+      - uses: actions/upload-artifact@v4
+        if: inputs.mode == 'ipa'
+        with:
+          name: Recorder-unsigned
+          path: build/Recorder.ipa
+          if-no-files-found: error
