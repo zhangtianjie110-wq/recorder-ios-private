@@ -140,6 +140,7 @@ final class Bridge: @unchecked Sendable {
     var connected = false
     var permitted: Bool { connected && (wifi || defaults.bool(forKey: "cellular")) }
     private var offlineOnce: Set<UUID> = []
+    private var retryAfter: [UUID: ContinuousClock.Instant] = [:]
     var used: Double { capacity > 0 ? 1 - Double(available) / Double(capacity) : 0 }
     init() {
         defaults.register(defaults: ["minutes": 180, "split": 2.0, "concurrent": 2, "interval": 60, "auto": true, "retention": 30])
@@ -225,6 +226,8 @@ final class Bridge: @unchecked Sendable {
     }
     func check() async {
         guard permitted, !locked else { return }
+        let monitored = Set(library.channels.filter { !$0.saved }.map(\.id))
+        retryAfter = retryAfter.filter { monitored.contains($0.key) }
         let reader = StreamReader(wifiOnly: !defaults.bool(forKey: "cellular"))
         let quality = defaults.integer(forKey: "quality")
         let queue = library.channels.filter { !$0.saved && !$0.direct && !$0.missingAddress && jobs[$0.id] == nil }
@@ -250,12 +253,16 @@ final class Bridge: @unchecked Sendable {
                 if let url {
                     offlineOnce.remove(id)
                     if online.insert(id).inserted { notice("开播提醒", channel.name + " · 已开播", id) }
+                    if !held.contains(id), let deadline = retryAfter[id], ContinuousClock.now < deadline {
+                        states[id] = "连接失败 · 等待补试"
+                        continue
+                    }
                     states[id] = held.contains(id) ? "本场已停止 · 可手动录制" : "直播中 · 等待录制"
                     if jobs[id] == nil && !held.contains(id) && defaults.bool(forKey: "auto") && jobs.count < defaults.integer(forKey: "concurrent") {
                         start(channel, resolved: url)
                     }
                 } else if !offlineOnce.insert(id).inserted {
-                    online.remove(id); held.remove(id); states[id] = "未开播"
+                    online.remove(id); held.remove(id); retryAfter[id] = nil; states[id] = "未开播"
                 } else {
                     states[id] = "等待确认下播"
                 }
@@ -263,6 +270,9 @@ final class Bridge: @unchecked Sendable {
         }
     }
     func start(_ channel: Channel, resolved: URL? = nil) {
+        guard library.channels.contains(where: { $0.id == channel.id && $0.url == channel.url }) else {
+            warning = "来源已变更，请重新选择"; return
+        }
         guard !channel.missingAddress else { warning = "请左滑更新授权地址"; return }
         offlineOnce.remove(channel.id)
         guard !channel.expired else { warning = "\(channel.directLabel)授权地址已过期，请更新地址"; return }
@@ -284,6 +294,8 @@ final class Bridge: @unchecked Sendable {
         var invalidSegment = false
         var reason = "达到设定时间"
         var announced = false
+        var consecutiveRetries = 0
+        var connectionFailed = false
         while job.reason == nil && Date().timeIntervalSince(job.start) < job.duration {
             if !permitted {
                 continuation = nil; source = nil
@@ -292,7 +304,7 @@ final class Bridge: @unchecked Sendable {
                 while !permitted && job.reason == nil && Date() < until && Date().timeIntervalSince(job.start) < job.duration {
                     try? await Task.sleep(for: .seconds(1))
                 }
-                guard permitted else { reason = "网络等待超时"; break }
+                guard permitted else { reason = "网络等待超时"; connectionFailed = true; break }
                 continue
             }
             job.networkInterrupted = false
@@ -318,11 +330,16 @@ final class Bridge: @unchecked Sendable {
                 let base = job.bytes, elapsed = job.seconds
                 let watcher = Task {
                     var previous: Int64 = 0
+                    var firstWrite: ContinuousClock.Instant?
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(1))
                         if Task.isCancelled { return }
                         let bytes = capture_size(bridge.pointer)
                         if bytes > previous && capture_seconds(bridge.pointer) > 0 {
+                            let now = ContinuousClock.now
+                            if let firstWrite {
+                                if now - firstWrite >= .seconds(30) { consecutiveRetries = 0 }
+                            } else { firstWrite = now }
                             job.lastWrite = Date(); previous = bytes; job.bytes = base + bytes
                             job.seconds = elapsed + capture_seconds(bridge.pointer); job.status = "录制中"
                             job.background?.progress.completedUnitCount = Int64(min(job.seconds, job.duration))
@@ -361,10 +378,13 @@ final class Bridge: @unchecked Sendable {
                 if job.networkInterrupted { source = nil; job.lastWrite = nil; continue }
                 if error is CocoaError { reason = "文件访问失败，请检查存储空间"; break }
                 reason = (error as? StreamIssue)?.message ?? "无法访问来源或写入文件"
-                guard job.reason == nil, job.attempts < 3 else { break }
-                job.attempts += 1; job.status = "重连中 · \(job.attempts)/3"; source = nil; job.lastWrite = nil
-                for _ in 0..<(1 << job.attempts) {
-                    if job.reason != nil { break }
+                guard job.reason == nil else { break }
+                guard consecutiveRetries < 3 else { connectionFailed = true; break }
+                consecutiveRetries += 1
+                job.attempts += 1; job.status = "重连中 · \(consecutiveRetries)/3"; source = nil; job.lastWrite = nil
+                reason = "达到设定时间"
+                for _ in 0..<(1 << consecutiveRetries) {
+                    if job.reason != nil || Date().timeIntervalSince(job.start) >= job.duration { break }
                     try? await Task.sleep(for: .seconds(1))
                 }
             }
@@ -382,6 +402,12 @@ final class Bridge: @unchecked Sendable {
         log("\(reason) · 历时 \(Date().timeIntervalSince(job.start).clock) · 媒体 \(job.seconds.clock) · \(job.bytes) 字节 · 最后写入 \(job.lastWrite?.formatted(date: .omitted, time: .standard) ?? "无") · 重试 \(job.attempts) · 电量变化 \(power)")
         notice(success ? "录制完成" : "录制失败", "\(channel.name) · \(reason) · \(job.seconds.clock) · \(sizeText(job.bytes))", channel.id, job.lastClip)
         job.worker = nil; jobs[channel.id] = nil
+        if resolved != nil, connectionFailed, job.reason == nil, !invalidSegment,
+           !announced, job.lastClip == nil, retryAfter[channel.id] == nil,
+           Date().timeIntervalSince(job.start) < job.duration {
+            retryAfter[channel.id] = ContinuousClock.now.advanced(by: .seconds(60))
+            held.remove(channel.id)
+        }
         if channel.direct { online.remove(channel.id); held.remove(channel.id) }
         states[channel.id] = success ? "已停止" : reason
         if jobs.isEmpty { UIApplication.shared.isIdleTimerDisabled = false; UIDevice.current.isBatteryMonitoringEnabled = false }
@@ -424,9 +450,11 @@ final class Bridge: @unchecked Sendable {
     func ensureSpace() -> Bool {
         guard capacity > 0, available > 0, available <= capacity, !locked else { return false }
         if available > 1_100_000_000 { return true }
-        guard defaults.bool(forKey: "deleteOldest"), defaults.integer(forKey: "retention") > 0,
+        let days = defaults.integer(forKey: "retention")
+        guard defaults.bool(forKey: "deleteOldest"), days > 0,
               Date().timeIntervalSince(lastCleanup ?? .distantPast) > 60,
               let clip = library.clips.min(by: { $0.date < $1.date }),
+              clip.date < Date().addingTimeInterval(-Double(days) * 86400),
               clip.id != trash?.id, !exporting.contains(clip.id),
               !jobs.values.contains(where: { $0.channel.id == clip.source && clip.date >= $0.start }) else { return false }
         lastCleanup = Date()

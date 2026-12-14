@@ -1,4 +1,5 @@
 #include "Media.h"
+#include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
 #include <stdatomic.h>
@@ -36,6 +37,7 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     atomic_store(&capture->elapsed, 0);
     atomic_store(&capture->bytes, 0);
     AVDictionary *options = NULL;
+    AVBSFContext *aac = NULL;
     int result = -1, ready = 0, video = -1, audio = -1;
     int64_t origin = AV_NOPTS_VALUE;
     if (!input || !packet || atomic_load(&capture->cancelled)) goto cleanup;
@@ -90,6 +92,17 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
             origin = stamp;
         }
         if (stamp < origin) continue;
+        if (track == audio && input->streams[audio]->codecpar->codec_id == AV_CODEC_ID_AAC &&
+            packet->size >= 7 && packet->data[0] == 0xff && (packet->data[1] & 0xf6) == 0xf0) {
+            if (!aac) {
+                const AVBitStreamFilter *filter = av_bsf_get_by_name("aac_adtstoasc");
+                if (!filter || av_bsf_alloc(filter, &aac) < 0) goto cleanup;
+                if (avcodec_parameters_copy(aac->par_in, input->streams[audio]->codecpar) < 0) goto cleanup;
+                aac->time_base_in = base;
+                if (av_bsf_init(aac) < 0) goto cleanup;
+            }
+            if (av_bsf_send_packet(aac, packet) < 0 || av_bsf_receive_packet(aac, packet) < 0) goto cleanup;
+        }
         if (track == video && (packet->flags & AV_PKT_FLAG_KEY) &&
             (capture_size(capture) >= limit || (preview && stamp - origin >= 4000000))) {
             result = 1;
@@ -110,6 +123,7 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
         }
     }
 cleanup:
+    av_bsf_free(&aac);
     if (ready && av_write_trailer(output) < 0) result = -2;
     if (output && output->pb && avio_closep(&output->pb) < 0) result = -2;
     if (output) avformat_free_context(output);
