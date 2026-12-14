@@ -52,9 +52,37 @@ if not choices: sys.exit("No available iPhone runtime for iOS 26+")
 print(*max(choices)[2:])')
   read -r model runtime <<< "$device_spec"
   echo "Simulator: $model $runtime"
-  device=$(xcrun simctl create "Recorder validation" "$model" "$runtime")
-  trap 'xcrun simctl shutdown "$device" || true; xcrun simctl delete "$device" || true' EXIT
-  xcrun simctl bootstatus "$device" -b
+  timed_simctl() {
+    python3 - "$@" <<'PY'
+import subprocess, sys
+limit, action, *args = sys.argv[1:]
+try:
+    result = subprocess.run(['xcrun', 'simctl', action, *args], timeout=int(limit))
+except subprocess.TimeoutExpired:
+    print(f'simctl {action} timed out after {limit}s', file=sys.stderr)
+    sys.exit(124)
+sys.exit(result.returncode)
+PY
+  }
+  cleanup_device() {
+    if [ -n "${device:-}" ]; then
+      timed_simctl 20 shutdown "$device" || true
+      timed_simctl 20 delete "$device" || true
+      device=''
+    fi
+  }
+  device=''
+  trap cleanup_device EXIT
+  for attempt in 1 2; do
+    echo "Simulator boot attempt $attempt/2 (360s boot timeout)"
+    if device=$(timed_simctl 60 create "Recorder validation $attempt" "$model" "$runtime") &&
+       [ -n "$device" ] && timed_simctl 360 bootstatus "$device" -b; then
+      break
+    fi
+    echo "Simulator boot attempt $attempt failed" >&2
+    cleanup_device
+    if [ "$attempt" = 2 ]; then exit 1; fi
+  done
   xcrun simctl install "$device" build/simulator/Build/Products/Debug-iphonesimulator/Recorder.app
   for appearance in light dark; do
     xcrun simctl ui "$device" appearance "$appearance"
