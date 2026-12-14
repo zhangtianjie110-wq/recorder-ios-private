@@ -40,7 +40,20 @@ struct Root: View {
     @State private var mini = false
     @State private var splash = true
     @AppStorage("mini") private var allowMini = true
-    var body: some View {
+    private struct MonitorKey: Equatable {
+        let enabled: Bool
+        let interval: Int
+        let automatic: Bool
+        let quality: Int
+        let cellular: Bool
+        let channels: [Channel]
+    }
+    private var monitorKey: MonitorKey {
+        MonitorKey(enabled: phase == .active && (!face || unlocked) && store.permitted,
+                   interval: interval, automatic: automatic, quality: quality, cellular: cellular,
+                   channels: store.library.channels)
+    }
+    private var tabs: some View {
         TabView(selection: $tab) {
             Tab("首页", systemImage: "house", value: 0) {
                 Home(showNotices: $showNotices, adding: $adding) { live = $0; mini = false }
@@ -69,6 +82,9 @@ struct Root: View {
             }
         }
         .fullScreenCover(item: $playing) { clip in PlayerPage(clip: clip) }
+    }
+    var body: some View {
+        tabs
         .preferredColorScheme(appearance == 0 ? nil : appearance == 1 ? .light : .dark)
         .overlay {
             if face && !unlocked {
@@ -100,14 +116,15 @@ struct Root: View {
         }
         .onChange(of: cellular) { store.enforceNetwork() }
         .onChange(of: face) { unlocked = false }
-        .task(id: "\(phase)-\(interval)-\(automatic)-\(quality)-\(cellular)-\(store.permitted)-\(store.library.channels.map(\.id))-\(store.library.channels.map(\.saved))-\(face && !unlocked)") {
-            guard phase == .active, !face || unlocked else { return }
-            while !Task.isCancelled {
-                let started = ContinuousClock.now
-                await store.check()
-                let remaining = Duration.seconds(max(15, interval)) - started.duration(to: .now)
-                try? await Task.sleep(for: max(.seconds(2), remaining))
-            }
+        .task(id: monitorKey) { await monitor() }
+    }
+    private func monitor() async {
+        guard monitorKey.enabled else { return }
+        while !Task.isCancelled {
+            let started = ContinuousClock.now
+            await store.check()
+            let remaining = Duration.seconds(max(15, interval)) - started.duration(to: .now)
+            do { try await Task.sleep(for: max(.seconds(2), remaining)) } catch { return }
         }
     }
     func authenticate() {

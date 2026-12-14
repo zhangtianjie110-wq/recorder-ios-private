@@ -92,7 +92,9 @@ struct ChannelForm: View {
         }.padding(existing == nil ? 20 : 0).onAppear {
             name = existing?.name ?? "";address = existing.map { $0.missingAddress ? "" : $0.url.absoluteString } ?? seed
             notify = existing?.notifyOnLive ?? true;focus = linkFirst ? 1 : 0
-        }.keyframeAnimator(initialValue:0.0,trigger:shake){view,offset in view.offset(x:offset)} keyframes:{
+        }.keyframeAnimator(initialValue: CGFloat.zero, trigger: shake) { view, offset in
+            view.offset(x: offset)
+        } keyframes: { _ in
             LinearKeyframe(-7.0,duration:0.06);LinearKeyframe(7.0,duration:0.1);LinearKeyframe(0.0,duration:0.06)
         }
     }

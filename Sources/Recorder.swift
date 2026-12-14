@@ -5,7 +5,7 @@ import Photos
 import Network
 import UserNotifications
 
-struct Channel: Identifiable, Codable {
+struct Channel: Identifiable, Codable, Equatable {
     var id = UUID()
     var name: String
     var url: URL
