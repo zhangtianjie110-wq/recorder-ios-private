@@ -35,7 +35,7 @@ struct StreamIssue: LocalizedError {
 
 private enum UnsupportedPlaylist: String, Error {
     case protectedMedia = "不支持加密或受保护的媒体"
-    case partialMedia = "暂不支持字节范围或增量播放列表"
+    case partialMedia = "暂不支持增量播放列表"
 }
 
 struct Playlist {
@@ -66,9 +66,9 @@ struct Playlist {
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
                 guard let value = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)), value >= 0,
                       value < Int.max - lines.count else { throw StreamIssue("分片序号无效") }
-            } else if line.hasPrefix("#EXT-X-KEY:"), line != "#EXT-X-KEY:METHOD=NONE" {
+            } else if line.hasPrefix("#EXT-X-SESSION-KEY:") || (line.hasPrefix("#EXT-X-KEY:") && line != "#EXT-X-KEY:METHOD=NONE") {
                 throw UnsupportedPlaylist.protectedMedia
-            } else if line.contains("BYTERANGE") || line.hasPrefix("#EXT-X-SKIP:") {
+            } else if line.hasPrefix("#EXT-X-SKIP:") {
                 throw UnsupportedPlaylist.partialMedia
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 guard let value = line.components(separatedBy: "URI=\"").dropFirst().first?.split(separator: "\"").first else {
@@ -243,23 +243,71 @@ actor StreamReader {
         catch { return StreamIssue.inspection(error).roomStatus ?? .pending }
     }
 
+    private func verifiedProfile(_ address: URL) async throws -> ProfileSnapshot? {
+        guard let (profile, _) = try await publicProfile(address) else { return nil }
+        guard let username = profile.username, !username.isEmpty,
+              username.lowercased() == address.lastPathComponent.lowercased() else {
+            let reason = "无法核对目标主播，已停止"
+            throw StreamIssue(reason, roomStatus: .failed(reason))
+        }
+        return profile
+    }
+
+    func verificationSource(for room: URL) async throws -> URL {
+        guard let profile = try await verifiedProfile(room) else { throw StreamIssue("已离线") }
+        let candidates = ProfileSnapshot.mediaAddresses(profile.playlists, relativeTo: room)
+        guard let source = candidates.first else { throw StreamIssue("公开资料没有可用列表，请提供本场授权输入") }
+        guard candidates.count == 1, source.fragment == nil else { throw StreamIssue("无法唯一匹配，请指定授权主列表") }
+        return source
+    }
+
+    func verificationStatus(_ address: URL) async -> ChannelStatus {
+        do { return try await verifiedProfile(address) == nil ? .offline : .live }
+        catch { return StreamIssue.inspection(error).roomStatus ?? .pending }
+    }
+
+    func verificationVariant(_ address: URL) async throws -> HLSVariant {
+        func playlist(_ url: URL) async throws -> Playlist {
+            let response = try await load(URLRequest(url: url), limit: 2_000_000)
+            let result = try Playlist(response.data, base: response.url)
+            if result.advertOnly { throw StreamIssue("宣传片，已停止") }
+            guard !result.ended else { throw StreamIssue("已结束或为点播，已停止") }
+            return result
+        }
+        do {
+            let master = try await playlist(address)
+            guard !master.hasMedia, master.variants.allSatisfy({ $0.width > 0 && $0.height > 0 }),
+                  let top = HLSVariant.select(master.variants) else { throw StreamIssue("无法确认最高档，需要带分辨率的授权主列表") }
+            let media = try await playlist(top.url)
+            guard media.hasMedia, media.variants.isEmpty else { throw StreamIssue("最高档无可用直播分片") }
+            return top
+        } catch let issue as UnsupportedPlaylist { throw StreamIssue(issue.rawValue) }
+    }
+
     private struct Quality: Sendable {
         let width: Int, height: Int, fps: Double, bitrate: Int64
+        var knownPromo = false
         var edge: Int { min(width, height) }
         var rank: (Int, Double, Int64) { (width * height, fps, bitrate) }
 
         static func read(_ url: URL) -> Quality {
 #if STREAM_FIXTURES
             let low = url.lastPathComponent == "low.m3u8"
+            if url.lastPathComponent == "promo.m3u8" {
+                return Quality(width: 640, height: 480, fps: 30, bitrate: 1000000, knownPromo: true)
+            }
+            if url.lastPathComponent == "medium.m3u8" {
+                return Quality(width: 1280, height: 720, fps: 30, bitrate: 3000000)
+            }
             return Quality(width: low ? 856 : 1920, height: low ? 480 : 1080, fps: 30, bitrate: 6000000)
 #else
             let info = capture_quality(url.absoluteString)
-            return Quality(width: Int(info.width), height: Int(info.height), fps: info.fps, bitrate: info.bitrate)
+            return Quality(width: Int(info.width), height: Int(info.height), fps: info.fps, bitrate: info.bitrate, knownPromo: info.known_promo != 0)
 #endif
         }
     }
 
-    private func bestSource(_ urls: [URL], channel: URL, replacing target: HLSVariant? = nil) async throws -> URL {
+    private func bestSource(_ urls: [URL], channel: URL, advertised: HLSVariant?, replacing target: HLSVariant? = nil) async throws -> URL {
         var measured: [URL: Quality] = [:]
         try await withThrowingTaskGroup(of: (URL, Quality).self) { group in
             for (index, url) in urls.enumerated() {
@@ -270,9 +318,12 @@ actor StreamReader {
             for try await (address, quality) in group { measured[address] = quality }
         }
         try Task.checkCancellation()
-        let minimum = max(1, requiredEdge[channel] ?? 0)
+        if !measured.isEmpty && measured.values.allSatisfy({ $0.knownPromo }) {
+            throw StreamIssue.advertOnly("已匹配已知循环宣传片")
+        }
+        let minimum = max(1, requiredEdge[channel] ?? 0, min(advertised?.width ?? 0, advertised?.height ?? 0))
         let valid = urls.compactMap { url -> (URL, Quality)? in
-            guard let quality = measured[url], quality.edge >= minimum else { return nil }
+            guard let quality = measured[url], !quality.knownPromo, quality.edge >= minimum else { return nil }
             if let target {
                 guard target.width > 0, target.height > 0,
                       quality.edge >= min(target.width, target.height),
@@ -284,6 +335,7 @@ actor StreamReader {
         guard let best = valid.max(by: { $0.1.rank < $1.1.rank }) else {
             throw StreamIssue("未检测到符合要求的直播源，未降档", profileLive: true, transient: true)
         }
+        if let advertised { highest[channel] = advertised.reconnectRank }
         requiredEdge[channel] = best.1.edge
         return best.0
     }
@@ -359,11 +411,11 @@ actor StreamReader {
             let playlist: Playlist
             var live: (URL, Playlist)?
             var unavailable: HLSVariant?
-            var foundVariant = false
+            var advertised: HLSVariant?
             var checked = Set<URL>()
             for selected in variants.sorted(by: { $0.rank > $1.rank }) {
                 guard checked.insert(selected.url).inserted else { continue }
-                if let previous = highest[channel.url], selected.reconnectRank < previous, !sources.isEmpty { continue }
+                if let previous = advertised?.reconnectRank ?? highest[channel.url], selected.reconnectRank < previous, !sources.isEmpty { continue }
                 if let unavailable, !selected.matchesQuality(of: unavailable) { break }
                 let response: (data: Data, url: URL)
                 do {
@@ -402,17 +454,15 @@ actor StreamReader {
                     if !sources.isEmpty { continue }
                     throw StreamIssue("直播源仅提供 \(edge)p，等待 \(expected)p，未降档", profileLive: true, transient: true)
                 }
-                highest[channel.url] = selected.reconnectRank
-                foundVariant = true
-                if edge > 0 { requiredEdge[channel.url] = edge }
+                advertised = advertised ?? selected
                 if !sources.contains(response.url) { sources.append(response.url) }
                 live = (response.url, candidate)
             }
-            if let unavailable, !foundVariant && !sources.isEmpty {
-                return try await bestSource(sources, channel: channel.url, replacing: unavailable)
+            if let unavailable, advertised == nil && !sources.isEmpty {
+                return try await bestSource(sources, channel: channel.url, advertised: nil, replacing: unavailable)
             }
             if !sources.isEmpty {
-                return try await bestSource(sources, channel: channel.url)
+                return try await bestSource(sources, channel: channel.url, advertised: advertised)
             }
             if let unsupported {
                 throw StreamIssue(unsupported.rawValue)

@@ -182,6 +182,7 @@ final class Bridge: @unchecked Sendable {
     let defaults = UserDefaults.standard
     var library = Library()
     var jobs: [UUID: Job] = [:]
+    var verifyingMinute = false
     private let recordingClock = RecordingClockController()
     private(set) var clockHidden = false
     func setClockHidden(_ hidden: Bool) {
@@ -509,7 +510,7 @@ final class Bridge: @unchecked Sendable {
         }
     }
     func start(_ channel: Channel, resolved: URL? = nil, until: ContinuousClock.Instant? = nil, inspectedAt: ContinuousClock.Instant? = nil) {
-        guard !inBackground else { return }
+        guard !inBackground, !verifyingMinute else { return }
         guard library.channels.contains(where: { $0.id == channel.id && $0.url == channel.url }) else {
             warning = "来源已变更，请重新选择"; return
         }
@@ -735,7 +736,7 @@ final class Bridge: @unchecked Sendable {
         if !needsSaveTime { endSaveTask() }
     }
     func updateIdleTimer() {
-        UIApplication.shared.isIdleTimerDisabled = !inBackground && jobs.values.contains { $0.reason == nil && $0.continuedTask == nil }
+        UIApplication.shared.isIdleTimerDisabled = !inBackground && (verifyingMinute || jobs.values.contains { $0.reason == nil && $0.continuedTask == nil })
     }
     @discardableResult func finalize(_ item: Clip, recovery: Bool = false) async -> Clip? {
         if let existing = library.clips.first(where: { $0.id == item.id }) {

@@ -285,10 +285,10 @@ struct HLSVariant {
         return fps >= minimumFPS && bitrate >= Int64(averageBandwidth ?? 0)
     }
 
-    var rank: (Int, Int, Double) { (pixels, bandwidth, frameRate) }
+    var rank: (Int, Double, Int) { (pixels, frameRate, bandwidth) }
 
     var reconnectRank: (Int, Int, Double) {
-        guard pixels > 0 else { return rank }
+        guard pixels > 0 else { return (pixels, bandwidth, frameRate) }
         let rate = (29...30).contains(frameRate) ? 30.0 : frameRate
         return (pixels, 0, rate)
     }

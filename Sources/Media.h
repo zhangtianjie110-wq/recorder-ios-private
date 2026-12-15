@@ -1,7 +1,14 @@
 #include <stdint.h>
 typedef struct Capture Capture;
-typedef struct { int width, height; double fps; int64_t bitrate; } CaptureQuality;
+typedef struct { int width, height; double fps; int64_t bitrate; int known_promo; } CaptureQuality;
 CaptureQuality capture_quality(const char *source);
+void capture_verify_minute(Capture *capture);
+typedef struct {
+    int width, height, continuous, repeated, promo;
+    double fps, video_seconds, audio_seconds, offset;
+    const char *video_codec, *audio_codec;
+} MinuteReport;
+MinuteReport inspect_minute(const char *path);
 enum { CAPTURE_PREVIEW_RESYNC = -4 };
 Capture *capture_create(void);
 void capture_minimum_edge(Capture *capture, int edge);

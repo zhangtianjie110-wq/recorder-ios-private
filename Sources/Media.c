@@ -2,6 +2,8 @@
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/time.h>
+#include <libavutil/sha.h>
+#include <string.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -16,6 +18,7 @@ typedef struct {
 } PreviewFeed;
 
 struct Capture {
+    int verify_minute;
     int minimum_edge;
     atomic_int cancelled;
     atomic_llong bytes, elapsed;
@@ -28,6 +31,7 @@ struct Capture {
     PreviewFeed *subscriber, *feed;
 };
 Capture *capture_create(void) { return calloc(1, sizeof(Capture)); }
+void capture_verify_minute(Capture *capture) { capture->verify_minute = 1; }
 void capture_minimum_edge(Capture *capture, int edge) { capture->minimum_edge = edge; }
 static void lock_feed(Capture *recording) {
     while (atomic_exchange(&recording->changingFeed, 1)) av_usleep(1000);
@@ -162,6 +166,34 @@ static int open_source(AVFormatContext **input, const char *source) {
     return status < 0 ? status : avformat_find_stream_info(*input, NULL);
 }
 
+static int known_promo(AVFormatContext *input, int video) {
+    static const uint8_t expected[32] = {
+        0xe2,0x40,0x84,0x59,0xf4,0x5e,0x54,0x3c,0x75,0xb0,0x7d,0xc2,0xec,0xe3,0x16,0x67,
+        0xca,0xf4,0x95,0x74,0x7b,0x2d,0x33,0x8e,0xe4,0x59,0x4c,0x87,0xe6,0x4a,0x19,0x96
+    };
+    AVPacket *packet = av_packet_alloc();
+    struct AVSHA *hash = av_sha_alloc();
+    int frames = 0, matched = 0;
+    if (!packet || !hash || av_sha_init(hash, 256) < 0) goto done;
+    for (int count = 0; count < 48 && av_read_frame(input, packet) >= 0; count++) {
+        if (packet->stream_index == video && (frames || (packet->flags & AV_PKT_FLAG_KEY))) {
+            if (packet->size < 128) break;
+            av_sha_update(hash, packet->data + packet->size - 128, 128);
+            if (++frames == 3) {
+                uint8_t digest[32];
+                av_sha_final(hash, digest);
+                matched = memcmp(expected, digest, sizeof(expected)) == 0;
+                break;
+            }
+        }
+        av_packet_unref(packet);
+    }
+done:
+    av_packet_free(&packet);
+    av_free(hash);
+    return matched;
+}
+
 CaptureQuality capture_quality(const char *source) {
     CaptureQuality result = {0};
     AVFormatContext *input = avformat_alloc_context();
@@ -179,10 +211,73 @@ CaptureQuality capture_quality(const char *source) {
             result.height = stream->codecpar->height;
             result.fps = rate.den > 0 ? av_q2d(rate) : 0;
             result.bitrate = stream->codecpar->bit_rate > 0 ? stream->codecpar->bit_rate : input->bit_rate;
+            if (result.width == 640 && result.height == 480 && stream->codecpar->codec_id == AV_CODEC_ID_H264)
+                result.known_promo = known_promo(input, index);
         }
     }
     avformat_close_input(&input);
     return result;
+}
+
+MinuteReport inspect_minute(const char *path) {
+    MinuteReport report = {0};
+    AVFormatContext *file = NULL;
+    AVPacket *packet = av_packet_alloc();
+    struct AVSHA *hash = av_sha_alloc();
+    uint8_t keys[128][32];
+    int key_count = 0, frames = 0, status;
+    double first[2] = {0}, last[2] = {0}, end[2] = {0};
+    int seen[2] = {0};
+    if (!packet || !hash || avformat_open_input(&file, path, NULL, NULL) < 0 ||
+        avformat_find_stream_info(file, NULL) < 0 || file->nb_streams != 2) goto done;
+    const AVCodecParameters *video = file->streams[0]->codecpar, *audio = file->streams[1]->codecpar;
+    if (video->codec_type != AVMEDIA_TYPE_VIDEO || audio->codec_type != AVMEDIA_TYPE_AUDIO) goto done;
+    report.width = video->width;
+    report.height = video->height;
+    report.video_codec = avcodec_get_name(video->codec_id);
+    report.audio_codec = avcodec_get_name(audio->codec_id);
+    report.continuous = 1;
+    while ((status = av_read_frame(file, packet)) >= 0) {
+        int track = packet->stream_index;
+        if (track < 0 || track > 1 || packet->dts == AV_NOPTS_VALUE || packet->pts == AV_NOPTS_VALUE ||
+            packet->flags & AV_PKT_FLAG_CORRUPT) { report.continuous = 0; goto done; }
+        double unit = av_q2d(file->streams[track]->time_base);
+        double stamp = packet->dts * unit, pts = packet->pts * unit;
+        if (!seen[track] || pts < first[track]) first[track] = pts;
+        if (seen[track] && (stamp <= last[track] || stamp - last[track] > 0.25)) report.continuous = 0;
+        seen[track] = 1;
+        last[track] = stamp;
+        double until = pts + packet->duration * unit;
+        if (until > end[track]) end[track] = until;
+        if (!track) {
+            frames++;
+            if (packet->flags & AV_PKT_FLAG_KEY) {
+                uint8_t digest[32];
+                av_sha_init(hash, 256);
+                av_sha_update(hash, packet->data, packet->size);
+                av_sha_final(hash, digest);
+                for (int index = 0; index < key_count && index < 128; index++)
+                    if (!memcmp(keys[index], digest, sizeof digest)) report.repeated = 1;
+                memcpy(keys[key_count++ % 128], digest, sizeof digest);
+            }
+        }
+        av_packet_unref(packet);
+    }
+    if (status != AVERROR_EOF || !seen[0] || !seen[1]) report.continuous = 0;
+    report.video_seconds = end[0] - first[0];
+    report.audio_seconds = end[1] - first[1];
+    report.offset = first[0] - first[1];
+    if (report.video_seconds > 0) report.fps = frames / report.video_seconds;
+    if (report.width == 640 && report.height == 480) {
+        avformat_close_input(&file);
+        if (avformat_open_input(&file, path, NULL, NULL) < 0) report.continuous = 0;
+        else report.promo = known_promo(file, 0);
+    }
+done:
+    avformat_close_input(&file);
+    av_packet_free(&packet);
+    av_free(hash);
+    return report;
 }
 
 int capture_run(Capture *capture, const char *source, const char *path, int64_t limit, double duration, int preview) {
@@ -197,6 +292,7 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     AVDictionary *options = NULL;
     AVBSFContext *aac = NULL;
     int result = -1, ready = 0, video = -1, audio = -1;
+    int finished = 0;
     int64_t origin = AV_NOPTS_VALUE;
     int64_t payload_bytes = 0;
     int64_t split_at = AV_NOPTS_VALUE, queued_bytes = 0;
@@ -297,6 +393,14 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
             origin = stamp;
         }
         if (stamp < origin) continue;
+        if (capture->verify_minute) {
+            if (stamp - origin >= 60LL * AV_TIME_BASE) {
+                finished |= track == video ? 1 : 2;
+                if (finished == 3) { result = 3; break; }
+                continue;
+            }
+            if (finished & (track == video ? 1 : 2)) break;
+        }
         if (track == audio && input->streams[audio]->codecpar->codec_id == AV_CODEC_ID_AAC &&
             packet->size >= 7 && packet->data[0] == 0xff && (packet->data[1] & 0xf6) == 0xf0) {
             if (!aac) {

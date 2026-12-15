@@ -232,6 +232,7 @@ struct Home: View {
     @State private var feedback: String?
     @State private var issue: (channel: Channel, message: String)?
     @State private var webPreview: Channel?
+    @State private var qualityPreview: Channel?
     @State private var deleting: Channel?
     @State private var archived = false
     @AppStorage("auto") private var automatic = true
@@ -339,7 +340,12 @@ struct Home: View {
         .onChange(of: webPreview) { previous, current in
             if let previous, current == nil, phase == .active { store.retry(previous.id) }
         }
-        .onChange(of: store.permitted) { if !store.permitted { webPreview = nil } }
+        .fullScreenCover(item: $qualityPreview) { channel in
+            if let url = ProfileSnapshot.previewURL(for: channel.url) {
+                WebQualityPreview(url: url, channel: channel).privacyShield()
+            }
+        }
+        .onChange(of: store.permitted) { if !store.permitted { webPreview = nil; qualityPreview = nil } }
         .alert("检测提示", isPresented: Binding(get: { issue != nil }, set: { if !$0 { issue = nil } }), presenting: issue) { detail in
             if ProfileSnapshot.previewURL(for: detail.channel.url) != nil {
                 Button("官方网页预览") { webPreview = detail.channel }.disabled(!store.permitted)
@@ -354,7 +360,7 @@ struct Home: View {
             }
             Button("取消",role:.cancel) {}
         }
-        .onChange(of:phase) { if phase == .background { webPreview = nil;adding = false;editing = nil;selected = nil;deleting = nil } }
+        .onChange(of:phase) { if phase == .background { qualityPreview = nil;webPreview = nil;adding = false;editing = nil;selected = nil;deleting = nil } }
     }
     @ViewBuilder private func emptyHome(noMatches: Bool) -> some View {
         if !noMatches {
@@ -393,6 +399,11 @@ struct Home: View {
             }.frame(width: rect.width, height: rect.height).scaleEffect(1.06).shadow(radius: 12)
                 .position(x: rect.midX, y: rect.midY).allowsHitTesting(false)
             HStack(spacing: 0) {
+                if ProfileSnapshot.previewURL(for: channel.url) != nil {
+                    Button("画质", systemImage: "video") { qualityPreview = channel; selected = nil }
+                        .disabled(!store.permitted)
+                    Divider().frame(height: 18)
+                }
                 Button("编辑", systemImage: "pencil") { editing = channel; selected = nil }.disabled(busy)
                 Divider().frame(height: 18)
                 Button(channel.pinned == true ? "取消置顶" : "置顶", systemImage: "pin.fill") {
