@@ -16,6 +16,7 @@ typedef struct {
 } PreviewFeed;
 
 struct Capture {
+    int minimum_edge;
     atomic_int cancelled;
     atomic_llong bytes, elapsed;
     int64_t deadline, activity, payload;
@@ -27,6 +28,7 @@ struct Capture {
     PreviewFeed *subscriber, *feed;
 };
 Capture *capture_create(void) { return calloc(1, sizeof(Capture)); }
+void capture_minimum_edge(Capture *capture, int edge) { capture->minimum_edge = edge; }
 static void lock_feed(Capture *recording) {
     while (atomic_exchange(&recording->changingFeed, 1)) av_usleep(1000);
 }
@@ -144,6 +146,45 @@ static void resync_preview(Capture *capture) {
     atomic_store(&feed->overrun, 0);
 }
 
+static int open_source(AVFormatContext **input, const char *source) {
+    AVDictionary *options = NULL;
+    (*input)->flags |= AVFMT_FLAG_DISCARD_CORRUPT;
+#ifdef CAPTURE_FILE_TEST
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+#else
+    av_dict_set(&options, "protocol_whitelist", "https,tcp,tls,rtmp,rtmps", 0);
+#endif
+    av_dict_set(&options, "tls_verify", "1", 0);
+    av_dict_set(&options, "rw_timeout", "15000000", 0);
+    av_log_set_level(AV_LOG_QUIET);
+    int status = avformat_open_input(input, source, NULL, &options);
+    av_dict_free(&options);
+    return status < 0 ? status : avformat_find_stream_info(*input, NULL);
+}
+
+CaptureQuality capture_quality(const char *source) {
+    CaptureQuality result = {0};
+    AVFormatContext *input = avformat_alloc_context();
+    if (!input) return result;
+    Capture timer = {0};
+    timer.activity = av_gettime_relative();
+    timer.deadline = timer.activity + 8000000;
+    input->interrupt_callback = (AVIOInterruptCB){interrupted, &timer};
+    if (open_source(&input, source) >= 0) {
+        int index = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+        if (index >= 0) {
+            AVStream *stream = input->streams[index];
+            AVRational rate = stream->avg_frame_rate.num > 0 ? stream->avg_frame_rate : stream->r_frame_rate;
+            result.width = stream->codecpar->width;
+            result.height = stream->codecpar->height;
+            result.fps = rate.den > 0 ? av_q2d(rate) : 0;
+            result.bitrate = stream->codecpar->bit_rate > 0 ? stream->codecpar->bit_rate : input->bit_rate;
+        }
+    }
+    avformat_close_input(&input);
+    return result;
+}
+
 int capture_run(Capture *capture, const char *source, const char *path, int64_t limit, double duration, int preview) {
     AVFormatContext *input = capture->input, *output = NULL;
     AVPacket *packet = capture->next ? capture->next : av_packet_alloc();
@@ -172,17 +213,17 @@ int capture_run(Capture *capture, const char *source, const char *path, int64_t 
     if (!input) goto cleanup;
     input->interrupt_callback = (AVIOInterruptCB){interrupted, capture};
     if (!buffered) {
-        input->flags |= AVFMT_FLAG_DISCARD_CORRUPT;
-        av_dict_set(&options, "protocol_whitelist", "https,tcp,tls,rtmp,rtmps", 0);
-        av_dict_set(&options, "tls_verify", "1", 0);
-        av_dict_set(&options, "rw_timeout", "15000000", 0);
-        av_log_set_level(AV_LOG_QUIET);
-        int status = avformat_open_input(&input, source, NULL, &options);
-        if (status >= 0) status = avformat_find_stream_info(input, NULL);
+        int status = open_source(&input, source);
         if (status < 0) { result = input_error(status); goto cleanup; }
-        av_dict_free(&options);
     }
     video = capture->feed ? 0 : av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (video >= 0 && capture->minimum_edge > 0) {
+        const AVCodecParameters *codec = input->streams[video]->codecpar;
+        if (codec->width < capture->minimum_edge || codec->height < capture->minimum_edge) {
+            result = -5;
+            goto cleanup;
+        }
+    }
     audio = capture->feed ? 1 : av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, video, NULL, 0);
     if (video < 0 || audio < 0 || avformat_alloc_output_context2(&output, NULL, "mp4", path) < 0) goto cleanup;
     output->max_interleave_delta = 2000000;

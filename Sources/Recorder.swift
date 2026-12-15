@@ -432,7 +432,6 @@ final class Bridge: @unchecked Sendable {
             .compactMap { backoff.ready($0) ? byID[$0] : nil }
         guard !queue.isEmpty else { return }
         let reader = streamReader()
-        let quality = defaults.integer(forKey: "quality")
         typealias Inspection = Result<(url: URL?, started: ContinuousClock.Instant), StreamIssue>
         await withTaskGroup(of: (Int, Inspection).self) { group in
             var results: [Int: Inspection] = [:]
@@ -446,7 +445,7 @@ final class Bridge: @unchecked Sendable {
                     guard inspection.accepts(candidate.id, pass: pass) else { continue }
                     group.addTask {
                         let started = ContinuousClock.now
-                        do { return (position, .success((try await reader.inspect(candidate, quality: quality), started))) }
+                        do { return (position, .success((try await reader.inspect(candidate), started))) }
                         catch { return (position, .failure(StreamIssue.inspection(error))) }
                     }
                 }
@@ -467,8 +466,11 @@ final class Bridge: @unchecked Sendable {
                         continue
                     }
                     if let state = issue.roomStatus, state.offersWebPreview {
+                        if state == .advertOnly && status(id) != .advertOnly {
+                            log("[\(id.uuidString.prefix(6))] \(issue.message)")
+                        }
                         backoff.clear(id)
-                        recordingQueue.dequeue(id)
+                        if state == .verificationRequired || !canAutoRecord(id) { recordingQueue.dequeue(id) }
                         statuses[id] = state
                         continue
                     }
@@ -477,6 +479,7 @@ final class Bridge: @unchecked Sendable {
                     statuses[id] = issue.profileLive ? .liveUnavailable(issue.message) : .failed(issue.message)
                 case .success((.some(let url), let started)):
                     backoff.clear(id)
+                    if status(id) == .advertOnly { log("[\(id.uuidString.prefix(6))] 已重新取得直播播放列表") }
                     statuses[id] = .live
                     if announcedLive.insert(id).inserted, defaults.bool(forKey: "liveNotify"), current.notifyOnLive != false {
                         notice("开播提醒", current.name + " · 已开播", id)
@@ -562,6 +565,7 @@ final class Bridge: @unchecked Sendable {
         let channel = job.channel
         let battery = UIDevice.current.batteryLevel
         var source = resolved
+        var minimumEdge: Int32 = 0
         var continuation: Bridge?
         var invalidSegment = false
         var reason = "达到设定时间"
@@ -589,15 +593,14 @@ final class Bridge: @unchecked Sendable {
             do {
                 if source == nil {
                     let reader = streamReader()
-                    let quality = defaults.integer(forKey: "quality")
-                    source = try await reader.inspect(channel, quality: quality)
+                    source = try await reader.inspect(channel)
                     if source == nil, !channel.direct {
                         guard permitted, !job.networkInterrupted else { throw StreamIssue("网络中断", transient: true) }
                         job.status = "正在确认直播状态"
                         try await Task.sleep(for: .seconds(2))
                         guard job.reason == nil, ContinuousClock.now < deadline else { break }
                         guard permitted, !job.networkInterrupted else { throw StreamIssue("网络中断", transient: true) }
-                        source = try await reader.inspect(channel, quality: quality)
+                        source = try await reader.inspect(channel)
                     }
                 }
                 guard permitted, !job.networkInterrupted else { throw StreamIssue("网络中断", transient: true) }
@@ -646,6 +649,9 @@ final class Bridge: @unchecked Sendable {
                 }
                 let remaining = ContinuousClock.now.duration(to: deadline).components
                 let secondsLeft = Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18
+                let selectedEdge = await streamReader().minimumEdge(for: channel.url)
+                minimumEdge = max(minimumEdge, selectedEdge)
+                capture_minimum_edge(bridge.pointer, minimumEdge)
                 let result = await bridge.run(address, clip.url, splitBytes, max(0, secondsLeft))
                 job.payloadBytes += capture_payload(bridge.pointer)
                 watcher.cancel()
@@ -659,6 +665,7 @@ final class Bridge: @unchecked Sendable {
                     if library.pending.contains(where: { $0.id == clip.id }) { invalidSegment = true }
                 }
                 job.finalizing = false
+                if result == -5 { reason = "实际视频低于 \(minimumEdge)p，未降档录制"; break }
                 if result == -2 { job.roomPause = nil; reason = "写入失败，已停止录制"; break }
                 guard job.reason == nil else { break }
                 if result == -3 {

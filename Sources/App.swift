@@ -79,7 +79,6 @@ struct Root: View {
     @AppStorage("interval") private var interval = 30
     @AppStorage("auto") private var automatic = true
     @AppStorage("concurrent") private var concurrentLimit = 2
-    @AppStorage("quality") private var quality = 0
     @AppStorage("cellular") private var cellular = false
     @State private var unlocked = false
     @State private var tab = 0
@@ -96,13 +95,12 @@ struct Root: View {
         let interval: Int
         let automatic: Bool
         let concurrentLimit: Int
-        let quality: Int
         let cellular: Bool
         let channels: [Channel]
     }
     private var monitorKey: MonitorKey {
         MonitorKey(refreshID: store.refreshID, enabled: phase == .active && (!face || unlocked) && store.permitted,
-                   interval: interval, automatic: automatic, concurrentLimit: concurrentLimit, quality: quality, cellular: cellular,
+                   interval: interval, automatic: automatic, concurrentLimit: concurrentLimit, cellular: cellular,
                    channels: store.library.channels)
     }
     private var tabs: some View {
@@ -302,7 +300,7 @@ struct Home: View {
                                     let waiting = store.canAutoRecord(channel.id)
                                     feedback = kind.displayName + (waiting ? "，恢复免费公开且有可用直播源后自动录制" : "，当前不录制")
                                 }
-                                else if channel.direct || store.jobs[channel.id] != nil || store.status(channel.id) == .live { preview(channel) }
+                                else if channel.direct || store.jobs[channel.id] != nil || store.status(channel.id) == .live || store.status(channel.id) == .advertOnly || store.status(channel.id) == .waitingForStream { preview(channel) }
                                 else if store.status(channel.id).offersWebPreview {
                                     if store.permitted, ProfileSnapshot.previewURL(for: channel.url) != nil { webPreview = channel }
                                     else { feedback = store.permitted ? "正在等待直播源" : "等待可用网络" }

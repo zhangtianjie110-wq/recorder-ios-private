@@ -206,8 +206,7 @@ struct LiveView: View {
                 if finished { return }
             } else {
                 do {
-                    let quality = store.defaults.integer(forKey: "quality")
-                    let address = try await store.streamReader().inspect(channel, quality: quality)
+                    let address = try await store.streamReader().inspect(channel)
                     try Task.checkCancellation()
                     guard let address else {message = "直播已结束";return}
                     let asset = AVURLAsset(url:address,options:[AVURLAssetAllowsCellularAccessKey:!wifiOnly])
@@ -646,7 +645,6 @@ struct PlayerPage: View {
 struct SettingsView: View {
     @Environment(Recorder.self) private var store
     @State private var section = 0
-    @AppStorage("quality") private var quality = 0
     @AppStorage("auto") private var automatic = true
     @AppStorage("interval") private var interval = 30
     @AppStorage("mini") private var mini = true
@@ -679,8 +677,7 @@ struct SettingsView: View {
         VStack(spacing: 14) {
             Toggle("开播自动录制", isOn: $automatic)
             Divider()
-            Text("默认画质").frame(maxWidth: .infinity, alignment: .leading)
-            Picker("画质", selection: $quality) { Text("最佳").tag(0); Text("1080p").tag(1080); Text("720p").tag(720) }.pickerStyle(.segmented)
+            LabeledContent("录制画质", value: "仅最高档，不降档")
         }.panel()
         adjust("检测间隔", "\(interval) 秒", Binding(get: { Double(interval) }, set: { interval = Int($0) }), 15...300, 5)
         adjust("自动分段", String(format: "%.1f GB", split), $split, 1.8...5, 0.1)
@@ -700,7 +697,7 @@ struct SettingsView: View {
     }
     @ViewBuilder var storage: some View {
         CapacityCard()
-        Text("约还能录 \(Int(max(0, store.available - store.spaceReserve) / 1_000_000_000) / (quality == 720 ? 1 : quality == 1080 ? 2 : 3)) 小时 · 按单路默认画质估算").font(.caption).foregroundStyle(.secondary)
+        Text("约还能录 \(Int(max(0, store.available - store.spaceReserve) / 1_000_000_000) / 3) 小时 · 按单路最高画质估算").font(.caption).foregroundStyle(.secondary)
         VStack(spacing: 14) {
             Text("录像保留").frame(maxWidth: .infinity, alignment: .leading)
             Picker("空间不足时自动清理",selection:Binding(get:{deleteOldest ? retention : 0},set:{ days in

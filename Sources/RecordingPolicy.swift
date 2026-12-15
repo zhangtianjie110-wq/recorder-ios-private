@@ -42,7 +42,7 @@ enum ChannelStatus: Equatable {
 
     var isLive: Bool {
         switch self {
-        case .live, .restricted, .waitingForStream, .advertOnly, .liveUnavailable: return true
+        case .live, .restricted, .waitingForStream, .liveUnavailable: return true
         default: return false
         }
     }
@@ -85,6 +85,23 @@ enum ChannelStatus: Equatable {
 }
 
 struct ProfileSnapshot {
+    static func qualityHeight(_ key: String) -> Int? {
+        guard key.range(of: #"^[1-9][0-9]{2,3}([pP]([1-9][0-9]{0,2})?)?$"#, options: .regularExpression) != nil else { return nil }
+        return Int(key.prefix(while: { $0.isNumber }))
+    }
+
+    static func mediaAddresses(_ links: [String], relativeTo base: URL? = nil) -> [URL] {
+        var seen = Set<URL>()
+        return links.compactMap { link in
+            guard !link.contains("{"), !link.contains("}"), !link.contains("\\"),
+                  let media = URL(string: link, relativeTo: base)?.absoluteURL,
+                  media.scheme == "https", let host = media.host, !host.isEmpty,
+                  media.user == nil, media.password == nil, media.pathExtension.lowercased() == "m3u8",
+                  seen.insert(media).inserted else { return nil }
+            return media
+        }
+    }
+
     static func requiresAgeVerification(_ page: String) -> Bool {
         let prompts = ["请验证您的年龄后观看", "请先验证年龄", "請驗證您的年齡後觀看", "verify your age to watch", "verify your age to continue"]
         guard page.contains("<"), page.contains("年龄") || page.contains("年齡") || page.range(of: "verify", options: .caseInsensitive) != nil else { return false }
@@ -108,8 +125,11 @@ struct ProfileSnapshot {
     enum State: Equatable { case offline, restricted(RoomRestriction), unknown, live, liveOnly }
     private static let restrictedFlags = ["isPrivate", "privateShow", "isPrivateShow", "isPaid", "isPaidShow", "isTicketShow", "isGroupShow", "isTicketOnly"]
     let state: State
-    let playlist: String?
+    let playlists: [String]
+    var playlist: String? { playlists.first }
     let streamName: String?
+    let modelID: Int?
+    let username: String?
 
     static func request(for url: URL) -> URLRequest {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -119,7 +139,9 @@ struct ProfileSnapshot {
     }
 
     init?(page: String) {
-        guard let fields = Self.targetFields(page) else { return nil }
+        guard let (fields, camera) = Self.targetFields(page) else { return nil }
+        modelID = fields["id"] as? Int
+        username = fields["username"] as? String
         let labels = ["status", "modelStatus", "showStatus"].compactMap { key in
             (fields[key] as? String)?.lowercased().filter { !$0.isWhitespace && $0 != "_" && $0 != "-" }
         }
@@ -150,17 +172,42 @@ struct ProfileSnapshot {
         } else {
             state = .unknown
         }
-        playlist = ["hlsPlaylist", "hlsUrl", "playlistUrl"].compactMap { fields[$0] as? String }
-            .first { !$0.isEmpty }
+        var seen = Set<String>()
+        let links = Self.playbackLinks(fields) + Self.playbackLinks(camera)
+        playlists = links.compactMap { raw in
+            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "&amp;", with: "&")
+            return !value.isEmpty && seen.insert(value).inserted ? value : nil
+        }
         streamName = fields["streamName"] as? String
     }
 
-    private static func targetFields(_ page: String) -> [String: Any]? {
+    private static func playbackLinks(_ fields: [String: Any], depth: Int = 0) -> [String] {
+        guard depth <= 4 else { return [] }
+        var keys = ["hlsPlaylist", "hlsUrl", "playlistUrl", "masterPlaylistUrl", "hls", "playback", "stream", "sources", "urls"]
+        if depth > 0 {
+            keys += ["src", "url", "original", "master", "playlist"]
+            keys += fields.keys.filter { qualityHeight($0) != nil }.sorted()
+        }
+        var links: [String] = []
+        for key in keys {
+            guard let value = fields[key] else { continue }
+            for entry in (value as? [Any]) ?? [value] {
+                if let link = entry as? String { links.append(link) }
+                else if let nested = entry as? [String: Any] {
+                    links += playbackLinks(nested, depth: depth + 1)
+                }
+            }
+        }
+        return links
+    }
+
+    private static func targetFields(_ page: String) -> ([String: Any], [String: Any])? {
         typealias Object = [String: Any]
         guard let marker = page.range(of: #""viewCamBase"\s*:\s*\{"#, options: [.regularExpression, .caseInsensitive]) else {
             guard let root = try? JSONSerialization.jsonObject(with: Data(page.utf8)) as? Object,
                   root["viewCamBase"] == nil, root["modelStatus"] != nil || root["showStatus"] != nil || root["isLive"] != nil else { return nil }
-            return root
+            return (root, [:])
         }
         let bytes = page.utf8
         let start = bytes.index(before: marker.upperBound)
@@ -190,7 +237,7 @@ struct ProfileSnapshot {
                 for key in ["hlsPlaylist", "hlsUrl", "playlistUrl", "streamName"] where (model[key] as? String ?? "").isEmpty {
                     model[key] = camera[key]
                 }
-                return model
+                return (model, camera)
             }
         }
         return nil
@@ -207,9 +254,10 @@ struct HLSVariant {
     let width: Int
     let height: Int
     let bandwidth: Int
+    let averageBandwidth: Int?
+    let frameRate: Double
     let url: URL
     private var pixels: Int { width * height }
-    private var shortEdge: Int { min(width, height) }
 
     init(info: String, url: URL) {
         let fields = info.dropFirst("#EXT-X-STREAM-INF:".count).split(separator: ",")
@@ -225,17 +273,32 @@ struct HLSVariant {
         } else {
             width = 0; height = 0
         }
-        bandwidth = Int(value("AVERAGE-BANDWIDTH")) ?? Int(value("BANDWIDTH")) ?? 0
+        averageBandwidth = Int(value("AVERAGE-BANDWIDTH"))
+        bandwidth = averageBandwidth ?? Int(value("BANDWIDTH")) ?? 0
+        let rate = Double(value("FRAME-RATE")) ?? 0
+        frameRate = rate.isFinite && rate > 0 ? rate : 0
         self.url = url
     }
 
-    static func select(_ variants: [Self], quality: Int = 0) -> Self? {
-        let known = variants.filter { $0.pixels > 0 }
-        let candidates = known.isEmpty ? variants : known
-        let ceiling = quality > 0 ? max(quality, candidates.map(\.shortEdge).min() ?? 0) : Int.max
-        return candidates.filter { $0.shortEdge <= ceiling }.max {
-            ($0.pixels, $0.height, $0.width, $0.bandwidth) < ($1.pixels, $1.height, $1.width, $1.bandwidth)
-        }
+    func acceptsBackup(fps: Double, bitrate: Int64) -> Bool {
+        let minimumFPS = frameRate == 60 ? 59.94 : frameRate
+        return fps >= minimumFPS && bitrate >= Int64(averageBandwidth ?? 0)
+    }
+
+    var rank: (Int, Int, Double) { (pixels, bandwidth, frameRate) }
+
+    var reconnectRank: (Int, Int, Double) {
+        guard pixels > 0 else { return rank }
+        let rate = (29...30).contains(frameRate) ? 30.0 : frameRate
+        return (pixels, 0, rate)
+    }
+
+    func matchesQuality(of best: Self) -> Bool {
+        rank == best.rank || (pixels > 0 && width == best.width && height == best.height && frameRate == best.frameRate)
+    }
+
+    static func select(_ variants: [Self]) -> Self? {
+        variants.max { $0.rank < $1.rank }
     }
 }
 

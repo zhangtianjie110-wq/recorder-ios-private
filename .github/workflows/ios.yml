@@ -30,6 +30,8 @@ jobs:
         run: |
           swiftc Sources/RecordingPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/check-policy"
           "$RUNNER_TEMP/check-policy"
+          swiftc -D STREAM_FIXTURES Sources/RecordingPolicy.swift Sources/Stream.swift Tests/StreamFixtures.swift -o "$RUNNER_TEMP/check-stream"
+          "$RUNNER_TEMP/check-stream"
       - run: brew install xcodegen
       - run: bash build.sh "$MODE"
         env:
