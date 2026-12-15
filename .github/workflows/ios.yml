@@ -19,10 +19,13 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.mode == 'simulator' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26 for iOS Simulator
+        if: inputs.mode == 'simulator'
+        run: echo 'DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer' >> \"$GITHUB_ENV\"
       - name: Check recording state decisions
         run: |
           swiftc Sources/RecordingPolicy.swift Tests/main.swift -o "$RUNNER_TEMP/check-policy"
